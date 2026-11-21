@@ -156,7 +156,7 @@ Sources: [config.py](../src/vllm_tt_plugin/config.py),
 | `model_capabilities` key | Default when absent | Meaning and current validation |
 |---|---|---|
 | `supports_spec_decode` | `False` | Allows speculative admission to continue. With `speculative_config`, the platform requires this declaration and a callable model-class `spec_plan`. The declaration does not enable speculation by itself. |
-| `spec_requirements` | Empty tuple | Lists supported contract features: `device_propose`, `hidden_feed`, `drafter_scores`, and `paged_drafter_cache`. The plugin translates a vLLM method into required features and rejects missing features. `normalize_declared_values` rejects a single string, unknown values, and duplicate values. |
+| `spec_requirements` | Empty tuple | Lists supported contract features: `device_propose`, `hidden_feed`, `drafter_scores`, `paged_drafter_cache`, and `checkpoint_mtp` (the drafter behind `propose_draft_tokens` runs the target checkpoint's own MTP layers). The plugin translates a vLLM method into required features and rejects missing features. `normalize_declared_values` rejects a single string, unknown values, and duplicate values. |
 | `spec_hidden_handoff` | Empty tuple | Lists `on_device`, `roundtrip`, or both. `resolve_speculative_plan` validates a nonempty declaration whenever the requested method requires `hidden_feed` or the model declares `hidden_feed`. `normalize_declared_values` applies the same name and duplicate checks. Without a hidden feed, speculative admission does not validate this declaration. |
 
 `resolve_speculative_plan` returns `None` without reading speculative
@@ -166,9 +166,10 @@ declarations when the launch has no `speculative_config`.
 |---|---|---|
 | `ngram` | None | Host n-gram proposal and greedy verification, subject to the model's `spec_plan`. |
 | `custom_class` | `device_propose` | Model-owned `propose_draft_tokens`. The `model` setting must be exactly `vllm_tt_plugin.model_owned_drafter`; this value is a dispatch marker, not a class the plugin imports. A model that consumes target hidden state must also declare `hidden_feed` and `spec_hidden_handoff`. |
+| `mtp` | `device_propose`, `hidden_feed`, `checkpoint_mtp` | Model-owned `propose_draft_tokens`, as for `custom_class`, on a model whose drafter runs the target checkpoint's MTP layers. The model also declares `spec_hidden_handoff`. The speculative `model` must be the target checkpoint (vLLM's default for the method). The draft `ModelConfig` vLLM builds for the method is never loaded. vLLM rewrites model-specific MTP method names to `mtp` before admission. |
 | `suffix` | None | Recognized, but rejected because the runner has no suffix proposer. |
 | `draft_model` | `device_propose`, `paged_drafter_cache` | Rejected because the plugin does not allocate a scheduler-owned drafter cache. |
-| `medusa`, `mlp_speculator`, and vLLM `EagleModelTypes` values | `device_propose`, `hidden_feed` | Recognized, but rejected because the runner has no proposer for these method names. A model-owned implementation uses `custom_class` instead. |
+| `medusa`, `mlp_speculator`, and the other vLLM `EagleModelTypes` values | `device_propose`, `hidden_feed` | Recognized, but rejected because the runner has no proposer for these method names. A model-owned implementation uses `custom_class` instead. |
 
 `TTPlatform.check_and_update_config` rejects generic speculative decoding with
 block-output execution. Single-process lane-DP is admitted, and its plan is

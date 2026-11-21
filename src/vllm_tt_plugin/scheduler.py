@@ -28,7 +28,7 @@ from vllm_tt_plugin.config import (
     tt_requests_cannot_resume,
 )
 from vllm_tt_plugin.logger import init_tt_logger
-from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHOD
+from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHODS
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -145,13 +145,16 @@ def spec_lookahead_tokens(plan, num_spec_tokens: int, method: str | None) -> int
     step's allocation covers. Upstream reserves lookahead only for the drafter
     methods it knows, and ``custom_class`` is not one of them, so without this
     reservation the rows that cross into the next block land in the null block
-    and the first token that reads them diverges from plain decode.
+    and the first token that reads them diverges from plain decode. Upstream
+    does reserve for ``mtp``, but K slots, sized for its own proposer; a
+    model-owned drafter serving ``mtp`` writes the same K+1 positions as under
+    ``custom_class``, so it gets the same reservation.
 
     An ngram launch also carries an admitted plan, but its drafts come from the
     plugin and its target verifies them inside the step's own allocation, so it
     reserves nothing here.
     """
-    if plan is None or num_spec_tokens <= 0 or method != MODEL_OWNED_DRAFT_METHOD:
+    if plan is None or num_spec_tokens <= 0 or method not in MODEL_OWNED_DRAFT_METHODS:
         return 0
     return num_spec_tokens + 1
 

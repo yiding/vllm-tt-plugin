@@ -20,12 +20,14 @@ Plugin `main` includes configuration admission, candidate construction, greedy
 and sampled acceptance and model-owned proposals. A model implementing this contract can
 serve speculative decoding within the following execution limits:
 
-- two drafting methods: **`ngram`**, which runs on the host and needs no
+- three drafting methods: **`ngram`**, which runs on the host and needs no
   model-side proposer (the target still implements `spec_plan` and verification),
-  and **`custom_class`**, which is the model's own drafter
-  proposing on device through `propose_draft_tokens`. Every other method vLLM
-  knows is refused at configuration time rather than admitted to draft
-  nothing.
+  **`custom_class`**, which is the model's own drafter
+  proposing on device through `propose_draft_tokens`, and **`mtp`**, vLLM's
+  method for the target checkpoint's own multi-token-prediction layers, served
+  by the same model-owned drafter on a model declaring `checkpoint_mtp`
+  (section 4b). Every other method vLLM knows is refused at configuration time
+  rather than admitted to draft nothing.
 - two accept modes, **`argmax_ids`** and **`logits`**, chosen per step from
   what the model declares (section 4h). A plan must offer at least one of
   them; `fused_sample` has no runner path. An ordinary narrow decode does not
@@ -109,7 +111,7 @@ launches without `speculative_config`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `supports_spec_decode` | `False` | Master gate. Absent means the model cannot serve any speculative configuration. |
-| `spec_requirements` | `[]` | What the drafter can serve: `device_propose`, `hidden_feed`, `drafter_scores`, `paged_drafter_cache`. |
+| `spec_requirements` | `[]` | What the drafter can serve: `device_propose`, `hidden_feed`, `drafter_scores`, `paged_drafter_cache`, `checkpoint_mtp`. `checkpoint_mtp` says the drafter behind `propose_draft_tokens` runs the target checkpoint's own MTP layers, which is what vLLM's `mtp` method requires besides `device_propose` and `hidden_feed` (section 4b). |
 | `spec_hidden_handoff` | `[]` | How the target hidden state reaches a device drafter: `on_device`, `roundtrip`. Required when `speculative_config.method` needs `hidden_feed`. |
 | `output_tokens_per_step` | `1` | Must stay `1`. A value above 1 selects the block-output rail, which cannot be combined with speculation. |
 | `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
@@ -171,7 +173,7 @@ order.
 
 **`spec_requirements`** is a `model_capabilities` key naming what the model's
 drafter can serve: `device_propose`, `hidden_feed`, `drafter_scores`,
-`paged_drafter_cache`. `resolve_speculative_plan` compares it against what the
+`paged_drafter_cache`, `checkpoint_mtp`. `resolve_speculative_plan` compares it against what the
 requested speculative method requires and raises naming the missing entries.
 It describes the drafter's needs; it does not say when the drafter will offer
 drafts.
@@ -181,7 +183,8 @@ hidden state reaches the drafter: `on_device`, `roundtrip`.
 `resolve_speculative_plan` requires it to be non-empty whenever `hidden_feed`
 is required by `speculative_config.method` or declared by the model.
 `resolve_speculative_plan` also reads `spec_requirements` and
-`spec_hidden_handoff` together for the model-owned drafter (`custom_class`):
+`spec_hidden_handoff` together for the model-owned drafter (`custom_class` or
+`mtp`):
 a model declaring `hidden_feed` and `roundtrip` gets its plan back without
 `supports_narrow_decode`, for the whole launch, because an ordinary decode
 returns no `VerifyOutput` and so hands that drafter no hidden handle. A model
@@ -491,13 +494,32 @@ section 4d.
 
 `hidden` is whatever this step's own `VerifyOutput.hidden` carried, handed back
 without being interpreted. A model that needs none returns none and receives
-none. Selecting this drafter requires vLLM's `custom_class` method, whose
+none. vLLM's `custom_class` method selects this drafter for any model
+declaring `device_propose` (and `mtp` for a model whose drafter is its
+checkpoint's MTP layers, below). The `custom_class` method's
 `model` key must be exactly `vllm_tt_plugin.model_owned_drafter`: vLLM demands
 a dotted proposer path for its custom-proposer extension. Upstream
 `create_custom_proposer` imports and constructs that class. The TT runner
 instead recognizes the fixed marker and calls the loaded model adapter; the TT
 runner does not import `vllm_tt_plugin.model_owned_drafter` or load a separate
 draft checkpoint from that value.
+
+vLLM's own `mtp` method selects the same drafter on a model whose
+`spec_requirements` also declare `checkpoint_mtp`, meaning its
+`propose_draft_tokens` runs the target checkpoint's multi-token-prediction
+layers. `mtp` requires `device_propose`, `hidden_feed` and `checkpoint_mtp`, so
+the model also declares a `spec_hidden_handoff` (section 1a). Everything in
+this section and the next applies unchanged: the runner calls
+`propose_draft_tokens` after every commit, an ordinary decode's included, and
+nothing else proposes. vLLM's `SpeculativeConfig` still builds a draft
+`ModelConfig` for the method (the checkpoint's MTP architecture, for example
+`Qwen4ExpMTP`), and its upstream model runner would load that draft model and
+reserve KV for it. The TT runner never reads that config: it builds no
+upstream proposer, loads no draft weights and allocates no drafter KV. vLLM
+points the method's `model` at the target checkpoint; `resolve_speculative_plan`
+refuses any other path, because the model drafts with the MTP layers of the
+checkpoint it loaded. A model without `checkpoint_mtp` is refused the method
+with the missing requirement named.
 
 ## 4c. The verify call under asynchronous scheduling
 
@@ -879,7 +901,9 @@ no accepted count for a request whose slot a preemption already released.
 `spec_lookahead_tokens(get_tt_spec_plan(vllm_config), self.num_spec_tokens,
 speculative_config.method)`, and `spec_lookahead_tokens` returns
 `num_spec_tokens + 1` when a `SpecPlan` was admitted, `num_spec_tokens` is
-positive, and `speculative_config.method` is `custom_class`. An
+positive, and `speculative_config.method` is `custom_class` or `mtp` (a
+model-owned drafter either way; upstream reserves `num_spec_tokens` for `mtp`,
+which the `max` below raises). An
 `ngram` launch also carries an admitted plan, but its drafts come from the
 plugin and its target verifies them inside the step's own allocation, so
 `spec_lookahead_tokens` returns zero for `ngram`. `TTScheduler.__init__` uses

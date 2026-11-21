@@ -367,7 +367,8 @@ The scheduler and runner divide the work as follows:
    `speculative_config.num_speculative_tokens`, so the scheduler reserves the
    admitted draft width.
 2. `TTScheduler` reserves `K+1` additional KV positions for a model-owned
-   `custom_class` drafter, where `K` is the admitted draft width. The drafter
+   drafter (`custom_class`, or `mtp` on a model declaring `checkpoint_mtp`),
+   where `K` is the admitted draft width. The drafter
    can write its next proposal over the committed anchor and `K` candidates.
    The host `ngram` drafter needs no additional proposal-side KV reservation.
 3. `TTModelRunner` builds a candidate block of width `1+K` when a decode step

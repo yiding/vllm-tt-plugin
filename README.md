@@ -657,12 +657,13 @@ vLLM. The selected adapter must declare
 `supports_spec_decode=True` and return an admissible `SpecPlan` from
 `spec_plan`. Architecture registration alone does not enable speculation.
 
-Two drafting methods execute today:
+Three drafting methods execute today:
 
 | `speculative_config.method` | Proposal source | Required model implementation |
 | --- | --- | --- |
 | `ngram` | vLLM's host `NgramProposer` | `spec_plan` and multi-position verification; no model-side proposer |
 | `custom_class` | The selected adapter's `propose_draft_tokens` | `spec_plan`, multi-position verification and `device_propose` in `spec_requirements` |
+| `mtp` | The selected adapter's `propose_draft_tokens`, running the checkpoint's own MTP layers | As `custom_class`, plus `hidden_feed`, `checkpoint_mtp` and a `spec_hidden_handoff`; no draft model is loaded |
 
 Two accept modes execute, chosen per step from the adapter's `SpecPlan`. With
 `argmax_ids` the runner accepts drafts that equal the target argmax, which
@@ -824,8 +825,8 @@ clear error before anything reaches the device:
 - Speculative decoding supports `argmax_ids` verification for greedy requests
   (and, on an adapter declaring `spec_ids_are_sampled`, for sampled requests
   on device-sampled steps) and `logits` verification for sampled ones, with
-  `ngram` or the model-owned `custom_class` drafter on a compatible tt-metal
-  adapter.
+  `ngram` or the model-owned drafter (`custom_class`, or `mtp` on an adapter
+  running its checkpoint's MTP layers) on a compatible tt-metal adapter.
   See [Speculative Decoding](#speculative-decoding) for launch settings,
   model selection and sampling limits.
 - LoRA is not currently supported.

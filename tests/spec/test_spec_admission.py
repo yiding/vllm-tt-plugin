@@ -21,6 +21,7 @@ import vllm  # noqa: F401
 from tests.spec.fake_spec_model import FakeSpecModel, make_fake_spec_model
 from vllm_tt_plugin.config import get_tt_spec_plan, store_tt_spec_plan
 from vllm_tt_plugin.spec_admission import (
+    CHECKPOINT_MTP_METHOD,
     MODEL_OWNED_DRAFT_METHOD,
     MODEL_OWNED_DRAFT_SENTINEL,
     method_requirements,
@@ -32,6 +33,7 @@ from vllm_tt_plugin.spec_decode import (
     DRAFTER_STATE_PAGED,
     HIDDEN_HANDOFF_ON_DEVICE,
     HIDDEN_HANDOFF_ROUNDTRIP,
+    SPEC_REQUIREMENT_CHECKPOINT_MTP,
     SPEC_REQUIREMENT_DEVICE_PROPOSE,
     SPEC_REQUIREMENT_HIDDEN_FEED,
     SpecPlan,
@@ -43,6 +45,10 @@ _SENTINEL = object()
 # The only MTP name admission can receive: SpeculativeConfig.__post_init__
 # rewrites every other MTPModelTypes member to "mtp" during construction.
 MTP_METHOD = "mtp"
+
+# The target checkpoint path of the test configs; vLLM points an ``mtp``
+# launch's speculative ``model`` at it.
+TARGET_CHECKPOINT = "/models/target-checkpoint"
 
 # The method the runner can propose for, which is what most of these tests want
 # when their subject is something other than the method itself.
@@ -66,6 +72,7 @@ def _config(
             else None
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        model_config=SimpleNamespace(model=TARGET_CHECKPOINT, model_weights=""),
         additional_config={},
     )
 
@@ -90,7 +97,6 @@ def test_host_drafters_ask_nothing_of_the_model():
 @pytest.mark.parametrize(
     "method",
     [
-        MTP_METHOD,
         "eagle",
         "eagle3",
         "dflash",
@@ -105,6 +111,17 @@ def test_device_drafters_need_propose_and_a_hidden_feed(method):
     assert method_requirements(method) == (
         SPEC_REQUIREMENT_DEVICE_PROPOSE,
         SPEC_REQUIREMENT_HIDDEN_FEED,
+    )
+
+
+def test_mtp_needs_a_drafter_running_the_checkpoints_own_mtp_layers():
+    # The plugin has no MTP proposer and loads no MTP draft model, so only a
+    # model that runs those layers itself can serve the method.
+    assert CHECKPOINT_MTP_METHOD == MTP_METHOD
+    assert method_requirements(MTP_METHOD) == (
+        SPEC_REQUIREMENT_DEVICE_PROPOSE,
+        SPEC_REQUIREMENT_HIDDEN_FEED,
+        SPEC_REQUIREMENT_CHECKPOINT_MTP,
     )
 
 
@@ -189,11 +206,88 @@ def test_a_method_with_no_proposer_is_refused():
 
 def test_a_device_method_is_refused_even_by_a_fully_declaring_model():
     # FakeSpecModel declares device_propose and hidden_feed, so nothing in its
-    # declarations refuses an MTP launch. Nothing calls propose_draft_tokens,
+    # declarations refuses an EAGLE launch. Nothing calls propose_draft_tokens,
     # so the runner must.
     with pytest.raises(ValueError) as excinfo:
-        _admit(_config(method=MTP_METHOD))
+        _admit(_config(method="eagle"))
     assert "no proposer drives it" in str(excinfo.value)
+
+
+def test_mtp_is_refused_to_a_model_whose_drafter_is_not_the_checkpoints_mtp():
+    # FakeSpecModel declares device_propose and hidden_feed: a drafter of its
+    # own, but not one it says runs the checkpoint's MTP layers.
+    with pytest.raises(ValueError) as excinfo:
+        _admit(_config(method=MTP_METHOD, model=TARGET_CHECKPOINT))
+    message = str(excinfo.value)
+    assert SPEC_REQUIREMENT_CHECKPOINT_MTP in message
+    assert "missing" in message
+
+
+def _checkpoint_mtp_model(**plan_kwargs):
+    variant = make_fake_spec_model(**plan_kwargs)
+    variant.model_capabilities = {
+        **FakeSpecModel.model_capabilities,
+        "spec_requirements": [
+            SPEC_REQUIREMENT_DEVICE_PROPOSE,
+            SPEC_REQUIREMENT_HIDDEN_FEED,
+            SPEC_REQUIREMENT_CHECKPOINT_MTP,
+        ],
+    }
+    return variant
+
+
+def test_a_model_running_its_checkpoints_mtp_layers_is_admitted_for_mtp():
+    """vLLM's own ``mtp`` method, served by the model's own drafter.
+
+    The launch names the method vLLM uses for the checkpoint's MTP layers, and
+    vLLM points its ``model`` at the target checkpoint. A model declaring
+    ``checkpoint_mtp`` drafts with those layers in ``propose_draft_tokens``,
+    so the launch is admitted like ``custom_class`` and keeps its narrow
+    decode (the hidden state stays on the device).
+    """
+    variant = _checkpoint_mtp_model(supports_narrow_decode=True)
+    plan = _admit(
+        _config(method=MTP_METHOD, model=TARGET_CHECKPOINT), model_class=variant
+    )
+
+    assert plan is not None
+    assert plan.effective_k == 7
+    assert plan.supports_narrow_decode is True
+
+
+def test_mtp_also_admits_the_target_checkpoints_weights_path():
+    # vLLM uses model_weights when it is set (a streamer cache dir in model).
+    config = _config(method=MTP_METHOD, model="/weights/target")
+    config.model_config.model_weights = "/weights/target"
+    assert _admit(config, model_class=_checkpoint_mtp_model()) is not None
+
+
+def test_mtp_refuses_a_draft_path_other_than_the_target_checkpoint():
+    """The model's drafter runs the MTP layers of the checkpoint it loaded.
+
+    A different ``model`` names weights nothing would load, so the drafting
+    would silently not be what the operator asked for.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        _admit(
+            _config(method=MTP_METHOD, model="/models/another-checkpoint"),
+            model_class=_checkpoint_mtp_model(),
+        )
+    message = str(excinfo.value)
+    assert "/models/another-checkpoint" in message
+    assert TARGET_CHECKPOINT in message
+    assert "propose_draft_tokens" in message
+
+
+def test_mtp_still_needs_a_declared_hidden_handoff():
+    variant = _checkpoint_mtp_model()
+    variant.model_capabilities = {
+        **variant.model_capabilities,
+        "spec_hidden_handoff": [],
+    }
+    with pytest.raises(ValueError) as excinfo:
+        _admit(_config(method=MTP_METHOD, model=TARGET_CHECKPOINT), model_class=variant)
+    assert "spec_hidden_handoff" in str(excinfo.value)
 
 
 def test_the_model_owned_drafter_is_admitted():
@@ -393,7 +487,7 @@ def test_a_hidden_feed_method_needs_a_declared_handoff():
     # A hidden-feed method, named explicitly: the default is the one method the
     # runner can propose for, and that one feeds nothing to a device drafter.
     with pytest.raises(ValueError) as excinfo:
-        _admit(_config(method=MTP_METHOD), model_class=variant)
+        _admit(_config(method="eagle"), model_class=variant)
     assert "spec_hidden_handoff" in str(excinfo.value)
 
 

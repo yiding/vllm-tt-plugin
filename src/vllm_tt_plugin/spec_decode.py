@@ -108,12 +108,18 @@ SPEC_REQUIREMENT_DEVICE_PROPOSE = "device_propose"
 SPEC_REQUIREMENT_HIDDEN_FEED = "hidden_feed"
 SPEC_REQUIREMENT_DRAFTER_SCORES = "drafter_scores"
 SPEC_REQUIREMENT_PAGED_DRAFTER_CACHE = "paged_drafter_cache"
+# The model's own drafter runs the target checkpoint's multi-token-prediction
+# layers, which is the drafter vLLM's ``mtp`` method names. Declaring it lets
+# the model serve that method itself: the runner calls propose_draft_tokens and
+# never loads the separate MTP draft model vLLM configures for the method.
+SPEC_REQUIREMENT_CHECKPOINT_MTP = "checkpoint_mtp"
 SPEC_REQUIREMENTS = frozenset(
     {
         SPEC_REQUIREMENT_DEVICE_PROPOSE,
         SPEC_REQUIREMENT_HIDDEN_FEED,
         SPEC_REQUIREMENT_DRAFTER_SCORES,
         SPEC_REQUIREMENT_PAGED_DRAFTER_CACHE,
+        SPEC_REQUIREMENT_CHECKPOINT_MTP,
     }
 )
 
@@ -606,6 +612,7 @@ __all__ = [
     "HIDDEN_HANDOFF_ON_DEVICE",
     "HIDDEN_HANDOFF_ROUNDTRIP",
     "SPEC_REQUIREMENTS",
+    "SPEC_REQUIREMENT_CHECKPOINT_MTP",
     "SPEC_REQUIREMENT_DEVICE_PROPOSE",
     "SPEC_REQUIREMENT_DRAFTER_SCORES",
     "SPEC_REQUIREMENT_HIDDEN_FEED",

@@ -210,6 +210,16 @@ def test_a_model_owned_drafter_reserves_the_anchor_and_every_draft():
     )
 
 
+def test_a_model_owned_mtp_drafter_reserves_the_same_as_custom_class():
+    """A model serving vLLM's ``mtp`` method with its own drafter writes the
+    same K+1 positions after a commit. Upstream reserves only K for ``mtp``
+    (sized for its own proposer), so the plugin raises it to K+1."""
+    assert (
+        spec_lookahead_tokens(_plan(NUM_SPEC_TOKENS), NUM_SPEC_TOKENS, "mtp")
+        == NUM_SPEC_TOKENS + 1
+    )
+
+
 def test_no_admitted_plan_reserves_nothing():
     """No admitted plan, or no drafts, leaves nothing to reserve for."""
     assert spec_lookahead_tokens(None, NUM_SPEC_TOKENS, MODEL_OWNED_DRAFT_METHOD) == 0

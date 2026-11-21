@@ -25,6 +25,7 @@ from vllm_tt_plugin.spec_decode import (
     DRAFTER_STATE_PAGED,
     HIDDEN_HANDOFF_ROUNDTRIP,
     HIDDEN_HANDOFFS,
+    SPEC_REQUIREMENT_CHECKPOINT_MTP,
     SPEC_REQUIREMENT_DEVICE_PROPOSE,
     SPEC_REQUIREMENT_HIDDEN_FEED,
     SPEC_REQUIREMENT_PAGED_DRAFTER_CACHE,
@@ -56,12 +57,25 @@ _RUNNABLE_ACCEPT_MODES = (ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_LOGITS)
 MODEL_OWNED_DRAFT_METHOD = "custom_class"
 MODEL_OWNED_DRAFT_SENTINEL = "vllm_tt_plugin.model_owned_drafter"
 
+# vLLM's method for the target checkpoint's own multi-token-prediction layers.
+# SpeculativeConfig rewrites every model-specific MTP name to this one before
+# admission sees it, and points its ``model`` at the target checkpoint. On TT
+# the drafter is the model's own: a model declaring ``checkpoint_mtp`` runs
+# those layers inside ``propose_draft_tokens``, exactly as under
+# ``custom_class``, and the draft model vLLM configures is never loaded.
+CHECKPOINT_MTP_METHOD = "mtp"
+
+# Methods whose drafts come from the loaded model's ``propose_draft_tokens``.
+MODEL_OWNED_DRAFT_METHODS = (MODEL_OWNED_DRAFT_METHOD, CHECKPOINT_MTP_METHOD)
+
 # Methods the runner can actually propose drafts for. The requirements table
 # below says what a method needs *of the model*; this says what the plugin has
 # implemented. Admitting a method with no proposer would start a server that
 # takes the speculative flags, drafts nothing, and serves plain decoding while
-# reporting a speedup it never achieved.
-_PROPOSABLE_METHODS = ("ngram", MODEL_OWNED_DRAFT_METHOD)
+# reporting a speedup it never achieved. ``mtp`` is here because its
+# requirements include ``checkpoint_mtp``: a model admitted for it has said
+# its own drafter proposes for it.
+_PROPOSABLE_METHODS = ("ngram", *MODEL_OWNED_DRAFT_METHODS)
 
 _DEVICE_DRAFTER = (SPEC_REQUIREMENT_DEVICE_PROPOSE, SPEC_REQUIREMENT_HIDDEN_FEED)
 
@@ -107,9 +121,18 @@ def _build_method_requirements() -> dict[str, tuple[str, ...]]:
         # named upstream methods below are different: each one is a drafter
         # architecture that reads the hidden state by construction.
         MODEL_OWNED_DRAFT_METHOD: (SPEC_REQUIREMENT_DEVICE_PROPOSE,),
+        # The checkpoint's own MTP layers. They read the target hidden state
+        # by construction, and only a model that runs them itself can serve
+        # the method: the plugin has no MTP proposer of its own, and loads no
+        # draft model for one.
+        CHECKPOINT_MTP_METHOD: (
+            *_DEVICE_DRAFTER,
+            SPEC_REQUIREMENT_CHECKPOINT_MTP,
+        ),
     }
     # EagleModelTypes flattens to EAGLE, every MTP variant and dFlash. All of
-    # them draft on device from the target's hidden state.
+    # them draft on device from the target's hidden state. The model-specific
+    # MTP names never reach admission (vLLM rewrites them to ``mtp``).
     for name in get_args(EagleModelTypes):
         table.setdefault(name, _DEVICE_DRAFTER)
     return table
@@ -130,6 +153,29 @@ def method_requirements(method: str) -> tuple[str, ...]:
         f"Set --spec-method, or the 'method' key inside --speculative-config, "
         f"to one of {sorted(table)}"
     )
+
+
+def _require_target_checkpoint(vllm_config, speculative_config, model_class):
+    """Refuse an ``mtp`` launch whose draft path is not the target checkpoint."""
+    model_config = getattr(vllm_config, "model_config", None)
+    targets = {
+        path
+        for path in (
+            getattr(model_config, "model", None),
+            getattr(model_config, "model_weights", None),
+        )
+        if path
+    }
+    declared_model = getattr(speculative_config, "model", None)
+    if declared_model not in targets:
+        raise ValueError(
+            f"speculative method {CHECKPOINT_MTP_METHOD!r} drafts with the "
+            "target checkpoint's own MTP layers, which "
+            f"{model_class.__name__}.propose_draft_tokens runs from the "
+            f"checkpoint it loaded ({sorted(targets)}), so the speculative "
+            f"'model' must be that checkpoint or absent, not "
+            f"{declared_model!r}"
+        )
 
 
 def resolve_speculative_plan(
@@ -220,6 +266,12 @@ def resolve_speculative_plan(
                 "requires a dotted path there and nothing imports it: the "
                 f"drafter is {model_class.__name__}.propose_draft_tokens"
             )
+
+    # vLLM points the ``mtp`` method's ``model`` at the target checkpoint. The
+    # model's drafter runs the MTP layers of the checkpoint it loaded, so any
+    # other path names weights nothing would load.
+    if method == CHECKPOINT_MTP_METHOD:
+        _require_target_checkpoint(vllm_config, speculative_config, model_class)
 
     # Refused on the requirement, not only on the returned plan, so a model
     # whose two declarations contradict each other is reported rather than
