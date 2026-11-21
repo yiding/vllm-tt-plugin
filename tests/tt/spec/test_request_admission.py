@@ -6,7 +6,9 @@
 modes. A launch whose model serves ``logits`` applies logprobs, structured
 output, ``allowed_token_ids``, ``bad_words`` and ``min_tokens`` in its accept
 walk and admits them. A launch whose model serves only ``argmax_ids`` cannot,
-and refuses each with HTTP 400 rather than answering without it. ``logit_bias``
+and refuses each with HTTP 400 rather than answering without it, except
+logprobs on a launch with narrow decode (``TT_SPEC_DRAFT_POLICY=solo``): such a
+request is never drafted and its ordinary decode returns them. ``logit_bias``
 is refused on every speculating launch, by vLLM itself before the plugin.
 """
 
@@ -25,14 +27,15 @@ CONTROLS = {
 
 
 @pytest.mark.parametrize("name", list(CONTROLS))
-def test_a_control_is_admitted_exactly_when_the_model_serves_logits(
+def test_a_control_is_admitted_exactly_when_a_path_applies_it(
     spec_server, spec_config, ascending_prompt, record, name
 ):
     result = spec_server.complete(
         ascending_prompt(16, start=3000), max_tokens=4, **CONTROLS[name]
     )
     record(status=result.status, body=result.body)
-    if "logits" in spec_config.accept_modes:
+    narrow_logprobs = name.startswith("logprobs") and spec_config.draft_policy == "solo"
+    if "logits" in spec_config.accept_modes or narrow_logprobs:
         assert result.status == 200, result.body
         return
     assert result.status == 400, result.body

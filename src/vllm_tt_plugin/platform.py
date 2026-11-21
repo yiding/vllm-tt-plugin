@@ -2691,18 +2691,20 @@ class TTPlatform(Platform):
         allowed_token_ids, bad_words and min_tokens. On a model serving only
         ``argmax_ids``, which certifies greedy decoding only:
 
-        - logprobs, structured output, allowed_token_ids, bad_words and
-          min_tokens are refused, because the greedy walk cannot apply them and
-          a verify would answer the request without them, silently;
-        - a sampled or penalized request decodes without speculation when the
-          model declares ``supports_narrow_decode``
+        - structured output, allowed_token_ids, bad_words and min_tokens are
+          refused, because the greedy walk cannot apply them and a verify
+          would answer the request without them, silently;
+        - a sampled or penalized request, or one asking for logprobs, decodes
+          without speculation when the model declares
+          ``supports_narrow_decode``
           (``TTModelRunner._publish_draft`` offers it no drafts, and
           ``_step_verifies`` runs the step as the ordinary decode), and is
           refused when it does not, because then every decode step is a verify
-          that commits the target argmax. On a model declaring
-          ``spec_ids_are_sampled`` a non-zero temperature alone no longer rules
-          a request out on a device-sampled step (SPEC_DECODE_CONTRACT.md,
-          section 4d rule 2); a penalty still does.
+          that commits the target argmax and returns no logprobs. On a model
+          declaring ``spec_ids_are_sampled`` a non-zero temperature alone no
+          longer rules a request out on a device-sampled step
+          (SPEC_DECODE_CONTRACT.md, section 4d rule 2); a penalty or logprobs
+          still do.
 
         vLLM itself refuses logit_bias, and a min_p above 1e-5, on a
         speculating launch before this runs. Refused per request rather than at
@@ -2724,12 +2726,10 @@ class TTPlatform(Platform):
         unsupported = []
         if params.logit_bias:
             unsupported.append("logit_bias")
-        # temperature and the penalties are absent: those requests speculate
-        # in logits mode, or decode without speculation. ``sampled`` below
-        # covers a launch that has neither.
+        # temperature, the penalties and logprobs are absent: those requests
+        # speculate in logits mode, or decode without speculation. ``sampled``
+        # below covers a launch that has neither.
         if not serves_logits:
-            if params.logprobs is not None:
-                unsupported.append(f"logprobs={params.logprobs!r}")
             if getattr(params, "structured_outputs", None) is not None:
                 unsupported.append("structured_outputs")
             if params.bad_words:
@@ -2740,9 +2740,12 @@ class TTPlatform(Platform):
                 unsupported.append(f"min_tokens={params.min_tokens!r}")
 
         # The same four conditions under which vLLM's InputBatch.add_request
-        # files the request into random_reqs or a penalty set, which is what
-        # TTModelRunner._request_is_speculable reads. min_p, top_p and top_k
-        # are absent because they do not move a greedy request's argmax.
+        # files the request into random_reqs or a penalty set, plus logprobs:
+        # what TTModelRunner._request_is_speculable reads. With narrow decode
+        # such a request is offered no drafts, and every step it shares runs
+        # as the ordinary decode, whose sampler applies them and returns its
+        # logprobs. min_p, top_p and top_k are absent because they do not move
+        # a greedy request's argmax.
         sampled = []
         if not spec_plan.supports_narrow_decode and not serves_logits:
             if params.sampling_type != SamplingType.GREEDY:
@@ -2754,6 +2757,8 @@ class TTPlatform(Platform):
             ):
                 if getattr(params, name) != neutral:
                     sampled.append(f"{name}={getattr(params, name)!r}")
+            if params.logprobs is not None:
+                sampled.append(f"logprobs={params.logprobs!r}")
 
         if not unsupported and not sampled:
             return
@@ -2766,16 +2771,16 @@ class TTPlatform(Platform):
             )
         if unsupported and not serves_logits:
             reasons.append(
-                "Logprobs, grammars and token filters need a model that "
-                "serves the logits accept mode."
+                "Grammars and token filters need a model that serves the "
+                "logits accept mode."
             )
         if sampled:
             reasons.append(
                 "This launch's model sends every decode step as a verify (its "
                 "SpecPlan does not keep supports_narrow_decode) and does not "
                 "serve logits, so a verify commits the target argmax on every "
-                f"row, and {sampled} would not be applied. Send temperature 0 "
-                "without penalties."
+                f"row, and {sampled} would not be honoured. Send temperature 0 "
+                "without penalties or logprobs."
             )
         elif serves_logits:
             reasons.append(
@@ -2784,8 +2789,8 @@ class TTPlatform(Platform):
             )
         elif spec_plan.supports_narrow_decode:
             reasons.append(
-                "Sampled requests (temperature, the penalties) ARE served "
-                "here -- they simply decode without speculation."
+                "Sampled requests (temperature, the penalties) and logprobs "
+                "ARE served here -- they simply decode without speculation."
             )
         raise VLLMValidationError(
             f"Speculative decoding on {cls.device_name} cannot serve this "

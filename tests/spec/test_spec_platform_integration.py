@@ -339,9 +339,16 @@ _LOGITS_ONLY_IDS = [
     "allowed_token_ids",
     "structured_outputs",
 ]
+# Of those, the ones refused with narrow decode too. Logprobs are absent: the
+# ordinary decode's sampler returns them, so with narrow decode they are
+# admitted and decoded unspeculated, like a sampled request (``_SAMPLED``).
+_REFUSED_CONTROLS = [
+    (field, value) for field, value in _LOGITS_ONLY_CONTROLS if field != "logprobs"
+]
+_REFUSED_IDS = [name for name in _LOGITS_ONLY_IDS if not name.startswith("logprobs")]
 
 
-@pytest.mark.parametrize("field, value", _LOGITS_ONLY_CONTROLS, ids=_LOGITS_ONLY_IDS)
+@pytest.mark.parametrize("field, value", _REFUSED_CONTROLS, ids=_REFUSED_IDS)
 @pytest.mark.parametrize("narrow", [True, False], ids=["narrow", "verify-only"])
 def test_a_request_the_greedy_walk_cannot_serve_is_refused(
     monkeypatch, vllm_config, field, value, narrow
@@ -352,7 +359,9 @@ def test_a_request_the_greedy_walk_cannot_serve_is_refused(
     ids and never sees logits, so it cannot arbitrate a token filter or a
     grammar, and it cannot produce logprobs. A verify would answer such a
     request without them, plausible and wrong, so admission refuses it with or
-    without narrow decode.
+    without narrow decode. Logprobs are the exception, in the ``_SAMPLED``
+    tests: with narrow decode such a request is never drafted, so the ordinary
+    decode answers it, logprobs included.
 
     ``min_p``, ``top_p`` and ``top_k`` are absent from this list because vLLM
     neutralises them itself on a greedy request, so they can only arrive
@@ -408,11 +417,16 @@ def test_logit_bias_stays_refused_whatever_the_model_serves(
         _validate(params)
 
 
+# The controls a narrow model serves by decoding the request unspeculated. Not
+# all of them sample: logprobs on a greedy request need the logits an
+# ``argmax_ids`` verify does not return.
 _SAMPLED = [
     ("temperature", 0.7),
     ("presence_penalty", 0.5),
     ("frequency_penalty", 0.5),
     ("repetition_penalty", 1.1),
+    ("logprobs", 1),
+    ("logprobs", 0),
 ]
 
 
@@ -496,6 +510,8 @@ def test_a_greedy_request_is_served_where_every_step_verifies(monkeypatch, vllm_
         {"temperature": 0.0, "repetition_penalty": 1.0},
         {"temperature": 0.0, "repetition_penalty": 0.9},
         {"temperature": 0.0, "top_p": 0.5, "top_k": 4, "min_p": 0.1},
+        {"temperature": 0.0, "logprobs": 0},
+        {"temperature": 0.0, "logprobs": 3},
     ],
 )
 def test_admission_refuses_exactly_what_the_runner_will_not_speculate(
@@ -505,10 +521,10 @@ def test_admission_refuses_exactly_what_the_runner_will_not_speculate(
 
     Admission reads the request's ``SamplingParams`` in the front-end process.
     The runner reads the sets vLLM's ``InputBatch.add_request`` files the same
-    request into, in the engine. Disagreement either way is a defect: a
-    request admitted that the runner then verifies by argmax, or a greedy
-    request refused for nothing. So the request goes through both, through a
-    real ``InputBatch``.
+    request into, and the request's own logprobs, in the engine. Disagreement
+    either way is a defect: a request admitted that the runner then verifies
+    by argmax, or a greedy request refused for nothing. So the request goes
+    through both, through a real ``InputBatch``.
     """
     from vllm.sampling_params import SamplingParams
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
@@ -525,20 +541,20 @@ def test_admission_refuses_exactly_what_the_runner_will_not_speculate(
         block_sizes=[16],
         kernel_block_sizes=[16],
     )
-    batch.add_request(
-        CachedRequestState(
-            req_id="r0",
-            prompt_token_ids=[1, 2, 3],
-            mm_features=None,
-            sampling_params=params,
-            generator=None,
-            block_ids=([0],),
-            num_computed_tokens=3,
-            output_token_ids=[],
-        )
+    state = CachedRequestState(
+        req_id="r0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=params,
+        generator=None,
+        block_ids=([0],),
+        num_computed_tokens=3,
+        output_token_ids=[],
     )
+    batch.add_request(state)
     runner = object.__new__(TTModelRunner)
     runner.input_batch = batch
+    runner.requests = {"r0": state}
     speculable = TTModelRunner._request_is_speculable(runner, "r0")
 
     # The runner above holds no accept modes, so it judges as an argmax_ids
@@ -627,7 +643,7 @@ def _process_until_admission(processor, params):
     ],
 )
 @pytest.mark.parametrize(
-    "field,value", [*_SAMPLED, ("temperature", 0.0), ("logprobs", 1)]
+    "field,value", [*_SAMPLED, ("temperature", 0.0), ("min_tokens", 4)]
 )
 def test_each_live_engine_uses_its_own_speculative_admission(
     monkeypatch, vllm_config, launches, field, value
@@ -641,7 +657,7 @@ def test_each_live_engine_uses_its_own_speculative_admission(
         params = _sampled_params(field, value)
         rejected = (
             launch == "verify-only" and (field, value) != ("temperature", 0.0)
-        ) or (launch == "narrow" and field == "logprobs")
+        ) or (launch == "narrow" and field == "min_tokens")
         if rejected:
             with pytest.raises(VLLMValidationError, match=field):
                 _process_until_admission(processor, params)

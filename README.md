@@ -803,9 +803,12 @@ On an adapter that serves `logits`, logprobs, structured output, `bad_words`,
 `allowed_token_ids` and `min_tokens` speculate too: the host accept walk
 applies each of them at every candidate column and returns each committed
 token's logprobs, as upstream's rejection sampler does. On an adapter that
-serves only `argmax_ids`, `TTPlatform.validate_request` rejects those five on
-a speculative launch. `logit_bias` is rejected on every speculative launch,
-and vLLM itself rejects it first. Prompt logprobs remain unsupported for all
+serves only `argmax_ids`, `TTPlatform.validate_request` rejects the last four
+on a speculative launch; a logprobs request decodes without speculation there
+when the plan keeps `supports_narrow_decode` (its steps run as the ordinary
+decode, whose sampler returns the logprobs), and is rejected when it does
+not. `logit_bias` is rejected on every speculative launch, and vLLM itself
+rejects it first. Prompt logprobs remain unsupported for all
 TT models. Only vLLM's Python frontend runs these checks, so a speculative
 launch with `VLLM_USE_RUST_FRONTEND=1` is refused at startup.
 

@@ -70,13 +70,16 @@ def _request(
     num_computed_tokens: int,
     temperature: float = 0.0,
     presence_penalty: float = 0.0,
+    logprobs: int | None = None,
 ) -> CachedRequestState:
     return CachedRequestState(
         req_id=req_id,
         prompt_token_ids=list(range(PROMPT_LEN)),
         mm_features=None,
         sampling_params=SamplingParams(
-            temperature=temperature, presence_penalty=presence_penalty
+            temperature=temperature,
+            presence_penalty=presence_penalty,
+            logprobs=logprobs,
         ),
         generator=None,
         block_ids=([0],),
@@ -90,6 +93,7 @@ def _add_decoding_request(
     req_id: str,
     temperature: float = 0.0,
     presence_penalty: float = 0.0,
+    logprobs: int | None = None,
 ) -> CachedRequestState:
     """Add a request whose whole history is computed, so it decodes next."""
     request = _request(
@@ -97,6 +101,7 @@ def _add_decoding_request(
         num_computed_tokens=PROMPT_LEN + OUTPUT_LEN - 1,
         temperature=temperature,
         presence_penalty=presence_penalty,
+        logprobs=logprobs,
     )
     batch.add_request(request)
     return request
@@ -580,6 +585,41 @@ def test_a_model_that_draws_its_ids_drafts_a_sampled_row_on_a_device_sampled_ste
     assert model_input.spec_mode is None and model_input.perform_device_sampling is True
     runner._publish_draft("penalised", [31, 32], model_input.perform_device_sampling)
     assert "penalised" not in runner._proposed_draft_token_ids
+
+
+@pytest.mark.parametrize("device_sampled", [False, True])
+@pytest.mark.parametrize("logprobs", [0, 2])
+def test_a_logprobs_request_is_decoded_unspeculated_on_a_narrow_model(
+    logprobs, device_sampled
+):
+    """A greedy request asking for logprobs is never drafted.
+
+    An ``argmax_ids`` verify returns ids, not the logits its logprobs come
+    from, so the request is not certifiable even on a model declaring
+    ``spec_ids_are_sampled`` with a device-sampled step. Every step it shares
+    is the ordinary decode, whose sampler returns them; admission lets it
+    through on a narrow model for exactly this reason
+    (``TTPlatform._reject_unsupported_speculative_request``).
+    """
+    batch = _batch()
+    requests = {
+        "greedy": _add_decoding_request(batch, "greedy"),
+        "logprobs": _add_decoding_request(batch, "logprobs", logprobs=logprobs),
+    }
+    runner = _fake_runner(
+        batch,
+        requests,
+        supports_narrow_decode=True,
+        spec_ids_are_sampled=True,
+        device_sampled=device_sampled,
+    )
+    assert runner._request_is_speculable("logprobs", device_sampled) is False
+    model_input = _decode(runner, "greedy", "logprobs", drafts=_drafts(greedy=[21, 22]))
+    assert model_input.spec_mode is None
+    assert model_input.input_tokens.shape == (MAX_NUM_REQS, 1)
+    assert model_input.num_valid_drafts is None
+    runner._publish_draft("logprobs", [31, 32], model_input.perform_device_sampling)
+    assert "logprobs" not in runner._proposed_draft_token_ids
 
 
 # endregion A request that is not speculable
