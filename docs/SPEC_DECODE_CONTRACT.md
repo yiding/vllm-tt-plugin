@@ -114,7 +114,7 @@ launches without `speculative_config`.
 | `spec_requirements` | `[]` | What the drafter can serve: `device_propose`, `hidden_feed`, `drafter_scores`, `paged_drafter_cache`, `checkpoint_mtp`. `checkpoint_mtp` says the drafter behind `propose_draft_tokens` runs the target checkpoint's own MTP layers, which is what vLLM's `mtp` method requires besides `device_propose` and `hidden_feed` (section 4b). |
 | `spec_hidden_handoff` | `[]` | How the target hidden state reaches a device drafter: `on_device`, `roundtrip`. Required when `speculative_config.method` needs `hidden_feed`. |
 | `output_tokens_per_step` | `1` | Must stay `1`. A value above 1 selects the block-output rail, which cannot be combined with speculation. |
-| `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw. The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
+| `spec_ids_are_sampled` | `False` | On a device-sampled step an `argmax_ids` verify returns the device sampler's draws: for a drafted row one draw per candidate column under the row's own temperature, top-k, top-p and seed, for an undrafted row the plain decode's own draw (or the model's own point-mass acceptance decision: the accepted drafts, then a replacement drawn without the rejected draft; section 4i). The id walk is then exact rejection sampling against the drafts, so a sampled request is speculable on such a step (a penalised one stays plain: the draws carry no penalty history). On a model that serves both modes the device draws take precedence over the host `logits` walk on a device-sampled step: `_spec_mode_for_step` picks `argmax_ids` where it picked `logits` before (section 4d, rule 2). Greedy rows stay the target argmax; a host-sampled step certifies nothing it did not before. |
 | `supports_async_decode` | `False` | Ordinary decode supports split submission/readback and the applicable decode reload contract. The platform disables async scheduling when this capability is absent. |
 | `supports_async_spec_decode` | `False` | Verification output and any hidden handle remain valid through deferred readback and proposal: see section 4c. Required when speculation is configured and async scheduling remains enabled after the ordinary capability check. |
 
@@ -1141,6 +1141,20 @@ from the target distribution at that column, which is exact rejection
 sampling against the drafts, so such a request is speculable and
 `TTModelRunner._publish_draft` offers it drafts. Nothing else about the walk,
 the commit or the bonus token changes (section 6).
+
+**A model-decided pass is the other valid answer.** A model whose drafter
+decides the acceptance itself may answer the same verify with its decision
+instead of one draw per column: the drafts it accepted, then the token it
+emits in place of the first rejected draft (or the bonus token when it
+accepted every draft), then any padding. This is exact when the model accepts
+draft `d` with probability `p(d)` and draws the replacement from the target
+distribution with `d` removed and renormalised (point-mass rejection
+sampling), because the replacement then never equals the rejected draft: the
+id walk accepts exactly the drafts the model accepted, stops at the
+replacement and commits it, so the walk and the model agree on the count
+without the runner knowing which form the model used. Columns past the
+replacement are never read. A model answering this way still declares
+`spec_ids_are_sampled`; every rule below applies unchanged.
 
 **Actual device sampling is required.** The draws exist only on a step the
 runner samples on the device: `TTModelRunner._decode_device_sampled` is true

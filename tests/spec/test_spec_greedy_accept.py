@@ -136,6 +136,26 @@ def test_the_committed_prefix_and_the_count_agree_on_every_row():
         assert (committed[row, count:] == PLACEHOLDER_TOKEN_ID).all()
 
 
+@pytest.mark.parametrize("accepted", [0, 1, 2, 3])
+def test_a_model_decided_pass_commits_exactly_its_decision(accepted):
+    """``spec_ids_are_sampled``, the model-decided form (contract section 4i).
+
+    The model answers with the drafts it accepted, then the replacement it drew
+    without the rejected draft (the bonus after all of them), then padding. The
+    replacement never equals the rejected draft, so the walk stops there and
+    commits exactly the model's ``accepted + 1`` tokens, whatever the padding.
+    """
+    drafts = [11, 12, 13]
+    replacement = 99 if accepted < len(drafts) else 7
+    decision = drafts[:accepted] + [replacement]
+    answer = decision + [PLACEHOLDER_TOKEN_ID] * (len(drafts) + 1 - len(decision))
+
+    committed, counts = _walk([answer], [drafts], [3])
+
+    assert counts.tolist() == [accepted + 1]
+    assert committed[0, : accepted + 1].tolist() == decision
+
+
 # endregion The walk
 
 # region Refusals
