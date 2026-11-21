@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import ttnn
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.model_loader import get_model_architecture
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import (
@@ -343,7 +343,13 @@ class TTWorker(WorkerBase):
         )
 
     def load_model(self):
-        self.model_runner.load_model()
+        # As upstream's GPU worker loads: under the worker's config, so a model
+        # class constructing itself in initialize_vllm_model can read the
+        # launch's settings (speculative_config, additional_config) through
+        # get_current_vllm_config. vLLM's WorkerWrapperBase sets it around
+        # worker construction and init_device only, not around this call.
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.load_model()
 
     def take_draft_token_ids(self) -> "DraftTokenIds | None":
         """Hand the runner's proposed drafts to the engine.

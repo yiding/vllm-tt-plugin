@@ -53,6 +53,11 @@ adapter = model_class.initialize_vllm_model(
 )
 ```
 
+`TTWorker.load_model` runs the factory under `set_current_vllm_config`, as
+upstream's GPU worker loads its models, so an adapter can read launch settings
+the factory does not pass (for example `speculative_config`) through
+`vllm.config.get_current_vllm_config()`.
+
 `initialize_vllm_model` returns the instance that implements the execution,
 allocation, and lifecycle hooks. The adapter owns model and weight preparation;
 `TTModelLoader.download_model` and `TTModelLoader.load_weights` are not implemented.
