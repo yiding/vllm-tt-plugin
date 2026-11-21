@@ -1034,6 +1034,14 @@ def reset_fabric(tt_config, num_devices):
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
+# Hardware command queues per device; ttnn opens at most two. The plugin passes
+# no queue id to ttnn, so its own calls use queue 0; queue 1 is there for a
+# model that overlaps transfers or programs on it. When the key is absent no
+# argument is passed and ttnn's default of one queue applies.
+_NUM_COMMAND_QUEUES_KEY = "num_command_queues"
+_SUPPORTED_NUM_COMMAND_QUEUES = (1, 2)
+
+
 def device_params_from_tt_config(tt_config, trace_mode):
     device_params = {}
 
@@ -1048,6 +1056,19 @@ def device_params_from_tt_config(tt_config, trace_mode):
 
     if tt_config and "l1_small_size" in tt_config:
         device_params["l1_small_size"] = tt_config["l1_small_size"]
+
+    if tt_config and _NUM_COMMAND_QUEUES_KEY in tt_config:
+        num_command_queues = tt_config[_NUM_COMMAND_QUEUES_KEY]
+        # bool is an int subclass and 2.0 == 2; accept only a real int.
+        if (
+            type(num_command_queues) is not int
+            or num_command_queues not in _SUPPORTED_NUM_COMMAND_QUEUES
+        ):
+            raise ValueError(
+                f"additional_config['tt']['{_NUM_COMMAND_QUEUES_KEY}'] must be one "
+                f"of {_SUPPORTED_NUM_COMMAND_QUEUES}, got {num_command_queues!r}"
+            )
+        device_params["num_command_queues"] = num_command_queues
 
     return device_params
 
