@@ -219,6 +219,9 @@ class MambaCacheGroups:
     # hits and of vLLM's prefill checkpoint positions; ``block_size`` when
     # ``None``.
     prefix_match_unit: int | None = None
+    # ``SpeculativeConfig.use_eagle_block_drop()``: vLLM then reserves each
+    # prefill checkpoint one ``prefix_match_unit`` lower (``mtp``).
+    drop_eagle_block: bool = False
     # ``MambaSpec.num_speculative_blocks`` K, the same in every Mamba group
     # and equal to the launch's speculative tokens: a window has ``1 + K``
     # columns.
@@ -525,6 +528,7 @@ class MambaCacheGroups:
             mamba_block_size=self.block_size,
             prefix_match_unit=self.prefix_match_unit or self.block_size,
             checkpoint_alignment=self.prefill_checkpoint_alignment,
+            drop_eagle_block=self.drop_eagle_block,
         )
 
     def _check_rows(
@@ -775,6 +779,15 @@ def mamba_attention_block_size(
     )
 
 
+def _drops_eagle_block(vllm_config: VllmConfig) -> bool:
+    """Whether vLLM's scheduler drops the EAGLE block, as upstream's
+    ``MambaPrefillCheckpointBuilder`` reads it."""
+    speculative_config = vllm_config.speculative_config
+    return speculative_config is not None and bool(
+        speculative_config.use_eagle_block_drop()
+    )
+
+
 def mamba_cache_groups(
     kv_cache_groups: Sequence[KVCacheGroupSpec], vllm_config: VllmConfig
 ) -> MambaCacheGroups | None:
@@ -844,6 +857,7 @@ def mamba_cache_groups(
             checkpoint_alignment if num_checkpoint_blocks else None
         ),
         prefix_match_unit=getattr(vllm_config.cache_config, "prefix_match_unit", None),
+        drop_eagle_block=_drops_eagle_block(vllm_config),
         # check_mamba_launch made it the launch's draft length in every group.
         num_speculative_blocks=specs[0].num_speculative_blocks,
     )

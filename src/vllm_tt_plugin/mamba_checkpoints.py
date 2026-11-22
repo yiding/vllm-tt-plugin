@@ -40,17 +40,21 @@ def prefill_checkpoints(
     mamba_block_size: int,
     prefix_match_unit: int,
     checkpoint_alignment: int,
+    drop_eagle_block: bool,
 ) -> list[tuple[int, int] | None]:
     """Each row's ``(position, block-table column)`` checkpoint, or ``None``.
 
     ``position`` is the token count whose state the row must write, and
     ``column`` the block-table column of the block vLLM reserves for it.
     ``prefix_match_unit`` is ``cache_config.prefix_match_unit``, or the Mamba
-    block size when unset, as upstream's ``MambaPrefillCheckpointBuilder``
-    passes it. TT serves no EAGLE-style speculative method (it admits
-    ``ngram`` and the model-owned drafter, ``custom_class``, for which
-    ``SpeculativeConfig.use_eagle_block_drop`` is false), so vLLM drops no
-    EAGLE block.
+    block size when unset, and ``drop_eagle_block`` is
+    ``SpeculativeConfig.use_eagle_block_drop()`` (false without speculative
+    decoding), both as upstream's ``MambaPrefillCheckpointBuilder`` passes
+    them. ``Scheduler`` hands the same bit to ``MambaManager`` as
+    ``drop_eagle_checkpoint_block``, which then reserves the checkpoint one
+    prefix-match unit lower. It is true for ``mtp``, which TT serves with a
+    model-owned drafter (``checkpoint_mtp``), and false for ``ngram`` and
+    ``custom_class``.
     """
     seq_lens = [c + s for c, s in zip(num_computed_tokens, num_scheduled_tokens)]
     offsets, columns = compute_mamba_prefill_checkpoints(
@@ -59,7 +63,7 @@ def prefill_checkpoints(
         hash_block_size=prefix_match_unit,
         mamba_block_size=mamba_block_size,
         checkpoint_alignment=checkpoint_alignment,
-        drop_eagle_block=False,
+        drop_eagle_block=drop_eagle_block,
     )
     return [
         (computed + offset, column) if column >= 0 else None

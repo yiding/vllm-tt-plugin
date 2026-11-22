@@ -78,7 +78,9 @@ from vllm_tt_plugin.config import store_tt_spec_plan
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.scheduler import TTScheduler
 from vllm_tt_plugin.spec_admission import (
+    CHECKPOINT_MTP_METHOD,
     MODEL_OWNED_DRAFT_METHOD,
+    MODEL_OWNED_DRAFT_METHODS,
     MODEL_OWNED_DRAFT_SENTINEL,
 )
 from vllm_tt_plugin.spec_decode import (
@@ -162,7 +164,7 @@ def _scheduler(
     """A real ``TTScheduler`` over a real ``KVCacheManager``.
 
     Prefix caching is on exactly in mode ``align``. With ``spec_plan`` the
-    scheduler schedules the drafts of the model-owned drafter.
+    scheduler schedules the drafts of ``spec_method``'s drafter.
     """
     model_config = ModelConfig(
         model=str(LOCAL_MODEL_CONFIG),
@@ -220,17 +222,21 @@ def _scheduler(
     if spec_plan is not None:
         # Attached after construction, as the platform would resolve a plan
         # from the stub model class, which declares none.
+        model_owned = spec_method in MODEL_OWNED_DRAFT_METHODS
         config.speculative_config = SpeculativeConfig(
-            method=spec_method,
+            method=MODEL_OWNED_DRAFT_METHOD if model_owned else spec_method,
             num_speculative_tokens=spec_plan.effective_k,
             target_model_config=config.model_config,
             target_parallel_config=config.parallel_config,
-            **(
-                {"model": MODEL_OWNED_DRAFT_SENTINEL}
-                if spec_method == MODEL_OWNED_DRAFT_METHOD
-                else NGRAM_LOOKUP
-            ),
+            **({"model": MODEL_OWNED_DRAFT_SENTINEL} if model_owned else NGRAM_LOOKUP),
         )
+        if spec_method == CHECKPOINT_MTP_METHOD:
+            # vLLM builds an ``mtp`` config only from a checkpoint with MTP
+            # layers, which the test model lacks. The scheduler and its
+            # KVCacheManager read only the method name of a model-owned
+            # drafter's config (``use_eagle``, ``use_eagle_block_drop``, and
+            # ``spec_lookahead_tokens``), so the method is renamed in place.
+            config.speculative_config.method = CHECKPOINT_MTP_METHOD
         store_tt_spec_plan(config, spec_plan)
     # As ``EngineCore`` resolves them from the groups.
     block_size, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, config)
@@ -380,8 +386,9 @@ class _Harness:
     """Drives ``TTScheduler`` and ``TTModelRunner`` through whole steps.
 
     With ``num_speculative_tokens`` K > 0 the launch speculates with the
-    model-owned drafter, for which ``propose`` stands in, or with the
-    runner's n-gram proposer (``spec_method`` ``ngram``). Each verify accepts
+    model-owned drafter, for which ``propose`` stands in (``spec_method``
+    ``custom_class``, or ``mtp``, for which vLLM drops the EAGLE block), or
+    with the runner's n-gram proposer (``spec_method`` ``ngram``). Each verify accepts
     a scripted prefix of the drafts through the runner's own accept walk and
     commit, so the scheduler and the runner see the counts a real verify
     produces.
@@ -418,11 +425,13 @@ class _Harness:
                 drafter_state=DRAFTER_STATE_INTERNAL,
                 supports_narrow_decode=narrow_decode,
             )
+            # As vLLM's SpeculativeConfig answers for these methods.
+            eagle = spec_method == CHECKPOINT_MTP_METHOD
             cfg.speculative_config = SimpleNamespace(
                 method=spec_method,
                 num_speculative_tokens=num_speculative_tokens,
-                use_eagle=lambda: False,
-                use_eagle_block_drop=lambda: False,
+                use_eagle=lambda: eagle,
+                use_eagle_block_drop=lambda: eagle,
                 **NGRAM_LOOKUP,
             )
             store_tt_spec_plan(cfg, spec_plan)
@@ -442,7 +451,7 @@ class _Harness:
         self.hash_block_size = self.scheduler.hash_block_size
         self.model = (
             _DraftingModel(self)
-            if num_speculative_tokens and spec_method == MODEL_OWNED_DRAFT_METHOD
+            if num_speculative_tokens and spec_method in MODEL_OWNED_DRAFT_METHODS
             else _RecordingModel()
         )
         self.runner = TTModelRunner(

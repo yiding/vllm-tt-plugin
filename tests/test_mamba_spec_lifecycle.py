@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """Speculative decoding over Qwen3.8 GDN state in vLLM ``MambaSpec`` blocks.
 
-The launch speculates with the model-owned drafter (``custom_class``) and K
-drafts per step, so every GDN group's ``MambaSpec`` declares K speculative
-blocks. ``tests.test_mamba_state_lifecycle._Harness`` drives a real
+The launch speculates with the model-owned drafter (``custom_class``, or
+``mtp`` where a test says so) and K drafts per step, so every GDN group's
+``MambaSpec`` declares K speculative blocks.
+``tests.test_mamba_state_lifecycle._Harness`` drives a real
 ``TTScheduler`` with its ``KVCacheManager`` and a real ``TTModelRunner`` over
 the Qwen3.8 TP=8 layout. Its drafter offers a scripted number of drafts per
 row, and each verify accepts a scripted prefix of them through the runner's
@@ -329,4 +330,40 @@ def test_ngram_drafts_resume_from_their_window_column():
 
     assert not h.scheduler.requests
     assert {(3, 1), (3, 2), (3, 3), (3, 4)} <= set(h.accepted)
+    assert h.cached_states_checked
+
+
+def test_mtp_prefill_checkpoints_follow_vllms_eagle_block_drop():
+    """vLLM's ``mtp`` method drops the EAGLE block: ``MambaManager`` reserves
+    a prompt's prefill checkpoint one prefix-match unit lower than for
+    ``custom_class``, and prefix hits land one unit lower too. The TT runner
+    serves ``mtp`` with the model-owned drafter, so it must place its
+    checkpoints by the same rule; ``_Harness.check_blocks`` compares each with
+    the block vLLM reserved, and the ledger checks every kept state a later
+    request reads."""
+    h = _Harness(
+        num_blocks=56,
+        max_num_batched_tokens=4096,
+        mode="align",
+        checkpoint_alignment=64,
+        num_speculative_tokens=3,
+        spec_method="mtp",
+    )
+    assert h.scheduler.use_eagle_block_drop
+    shared = _prompt(1, 3000)
+    for i, prompt_len in enumerate((1024, 2100, 3000)):
+        h.add(f"cold-{i}", prompt=_prompt(200 + i, prompt_len), max_tokens=8)
+    h.add("a", prompt=shared, max_tokens=8)
+    h.run(max_steps=400)
+    for i, prompt_len in enumerate((3000, 2500)):
+        h.add(f"warm-{i}", prompt=shared[:prompt_len], max_tokens=40)
+        h.run(max_steps=400)
+
+    assert not h.scheduler.requests
+    # Under custom_class these would be 2048: the last 1024-token block
+    # boundary of the 2100- and 3000-token prompts, where warm-0 and warm-1
+    # would then hit.
+    assert h.checkpoints == [("cold-1", 1024), ("cold-2", 1024), ("a", 1024)]
+    assert h.hits == {"warm-0": [1024], "warm-1": [1024]}
+    assert h.step_kinds["verify"]
     assert h.cached_states_checked
