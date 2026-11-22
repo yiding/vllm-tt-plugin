@@ -64,6 +64,7 @@ _SUPPORTS_DEVICE_GRAMMAR_KEY = "_tt_supports_device_grammar"
 _SPEC_PLAN_KEY = "_tt_spec_plan"
 _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
+_MAMBA_SPEC_LAYERS_KEY = "_tt_mamba_spec_layers"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -309,6 +310,22 @@ def store_tt_supports_device_grammar(
         additional = {}
         vllm_config.additional_config = additional
     additional[_SUPPORTS_DEVICE_GRAMMAR_KEY] = supported
+
+
+def get_tt_mamba_spec_layers(vllm_config: "VllmConfig") -> bool:
+    """Return whether the model class declares ``MambaSpec`` layers."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_MAMBA_SPEC_LAYERS_KEY, False))
+
+
+def store_tt_mamba_spec_layers(vllm_config: "VllmConfig", declared: bool) -> None:
+    """Store whether the model class declares ``MambaSpec`` layers, for the
+    frontend's request validation, which runs without the KV cache groups."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_MAMBA_SPEC_LAYERS_KEY] = bool(declared)
 
 
 def get_tt_supports_stage_inputs(vllm_config: "VllmConfig") -> bool:
@@ -699,21 +716,37 @@ _PREFILL_CHUNK_ALIGNMENT_KEY = "prefill_chunk_alignment"
 _PREFILL_CHUNK_ALIGNMENT_DEFAULT = 128
 
 
-def get_tt_prefill_chunk_alignment(vllm_config: "VllmConfig") -> int:
+def get_tt_prefill_chunk_alignment(
+    vllm_config: "VllmConfig", kv_block_size: int | None = None
+) -> int:
     """Token alignment every partial prefill chunk must end on (0 disables).
 
     A request admitted on leftover budget would otherwise start every later
     chunk on an odd offset; aligning chunk ends keeps the model's chunk walk on
     its native grid for every model served through this plugin.
+
+    ``kv_block_size`` is the attention block size of a model with
+    ``MambaSpec`` KV cache groups, ``None`` otherwise. Such a model resumes a
+    prefill only at the start of a KV block, which can be larger than the
+    default grid (Qwen3.8 uses 512 or 1024 tokens), so the alignment defaults
+    to the block size and an operator value must be a positive multiple of it.
     """
     tt_config = get_tt_config(vllm_config)
     value = tt_config.get(
-        _PREFILL_CHUNK_ALIGNMENT_KEY, _PREFILL_CHUNK_ALIGNMENT_DEFAULT
+        _PREFILL_CHUNK_ALIGNMENT_KEY, kv_block_size or _PREFILL_CHUNK_ALIGNMENT_DEFAULT
     )
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(
             f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}'] must be an "
             f"integer >= 0 (0 disables), got {value!r}"
+        )
+    if kv_block_size is not None and (value == 0 or value % kv_block_size):
+        raise ValueError(
+            f"additional_config['tt']['{_PREFILL_CHUNK_ALIGNMENT_KEY}']={value} is "
+            f"not a positive multiple of the KV block size {kv_block_size}. A model "
+            "with MambaSpec KV cache groups resumes a chunked prefill only at the "
+            f"start of a KV block; set a multiple of {kv_block_size} or leave the "
+            f"key unset ({kv_block_size})."
         )
     return value
 

@@ -28,7 +28,9 @@ from vllm_tt_plugin.config import (
     tt_requests_cannot_resume,
 )
 from vllm_tt_plugin.logger import init_tt_logger
+from vllm_tt_plugin.mamba_state import mamba_attention_block_size
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHODS
+from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -267,6 +269,42 @@ def _effective_prefill_step_limit(scheduler_config) -> tuple[int, str]:
     return limit, name
 
 
+def multimodal_prefill_limit(vllm_config) -> tuple[int, str]:
+    """The longest multimodal prompt a model with ``MambaSpec`` layers can
+    prefill, and the setting that bounds it.
+
+    ``TTScheduler._multimodal_prefill_grant`` prefills such a prompt in one
+    step, past ``long_prefill_token_threshold``. vLLM takes a scheduled
+    request's tokens out of ``max_num_scheduled_tokens`` (when set) and its
+    tokens plus draft slots out of ``max_num_batched_tokens``. With chunked
+    prefill on, the limit is also a multiple of the KV block size: a request
+    replayed after preemption carries its output tokens and can outgrow one
+    step, and its first chunk then ends on a KV block boundary at or after the
+    end of its last multimodal item, within one step.
+    """
+    scheduler_config = vllm_config.scheduler_config
+    batched = int(scheduler_config.max_num_batched_tokens)
+    spec = vllm_config.speculative_config
+    drafts = (
+        int(getattr(spec, "max_num_new_slots_for_drafting", 0) or 0)
+        if spec is not None
+        else 0
+    )
+    limit = batched - drafts
+    bound = f"max_num_batched_tokens={batched}"
+    if drafts:
+        bound += f" less {drafts} draft slots"
+    scheduled = scheduler_config.max_num_scheduled_tokens
+    if scheduled is not None and int(scheduled) < limit:
+        limit, bound = int(scheduled), f"max_num_scheduled_tokens={scheduled}"
+    if scheduler_config.enable_chunked_prefill:
+        block = int(vllm_config.cache_config.block_size)
+        if limit % block:
+            limit = limit // block * block
+            bound += f", rounded down to a multiple of the {block}-token KV block"
+    return limit, bound
+
+
 def _validate_prefill_chunk_alignment(align: int, scheduler_config) -> None:
     """Reject caps that can never let a new request reach the alignment grid.
 
@@ -325,6 +363,39 @@ def _require_kv_for_every_sequence(vllm_config, kv_cache_config) -> None:
             f"{usable} are usable. Lower max_num_seqs or max_model_len, or raise "
             "the model's get_max_tokens_all_users budget."
         )
+
+
+def scheduler_output_has_prefill_work(scheduler_output: SchedulerOutput) -> bool:
+    """Whether the scheduler output contains any context-phase work.
+
+    That is a new or resumed request, or a cached request with no output token
+    yet. ``is_context_phase`` is the exact signal for a cached chunked-prefill
+    continuation; token counts are ambiguous for a one-token final chunk and
+    speculative decode. ``TTModelRunner`` runs such a step as a prefill.
+    """
+    cached_reqs = scheduler_output.scheduled_cached_reqs
+    if scheduler_output.scheduled_new_reqs or cached_reqs.resumed_req_ids:
+        return True
+    return any(cached_reqs.is_context_phase(req_id) for req_id in cached_reqs.req_ids)
+
+
+def _carry_cleanup(earlier: SchedulerOutput, later: SchedulerOutput) -> None:
+    """Add to ``later`` the cleanup that ``earlier`` drained.
+
+    Every base ``schedule()`` pass drains ``finished_req_ids``, the freed
+    encoder cache entries, and the requests preempted since the previous pass,
+    even a pass that schedules nothing. When one ``TTScheduler.schedule()`` call
+    runs several passes and returns only ``later``, the runner must still
+    receive what ``earlier`` drained.
+    """
+    later.finished_req_ids |= earlier.finished_req_ids
+    later.free_encoder_mm_hashes = (
+        earlier.free_encoder_mm_hashes + later.free_encoder_mm_hashes
+    )
+    if earlier.preempted_req_ids:
+        later.preempted_req_ids = (
+            later.preempted_req_ids or set()
+        ) | earlier.preempted_req_ids
 
 
 class TTScheduler(AsyncScheduler):
@@ -396,6 +467,11 @@ class TTScheduler(AsyncScheduler):
         # before every one of its lanes' schedule() calls and owns the one
         # policy instance for the whole step, so this one stays dormant there.
         self._decode_interleave = TTDecodeInterleavePolicy(self.vllm_config)
+        # The step the default mode returned last, while it produces output
+        # tokens that update_from_output has not committed; and a prefill step
+        # kept for the next schedule() call. See _schedule_release_step.
+        self._unreleased_step: SchedulerOutput | None = None
+        self._deferred_prefill: SchedulerOutput | None = None
         self._pending_forced_reset_discard_counts: dict[str, int] = {}
         # Block-step decisions for the step currently being committed, read off
         # its SchedulerOutput in update_from_output so _update_request_with_output
@@ -409,8 +485,19 @@ class TTScheduler(AsyncScheduler):
         self._spec_session_owner: str | None = None
         self._pending_async_output_frames: dict[str, int] = {}
         self._widest_decode_batch_size = 0
+        mamba_block_size = mamba_attention_block_size(
+            self.kv_cache_config.kv_cache_groups
+        )
+        # The KV block size of a model with MambaSpec layers, whose multimodal
+        # requests _multimodal_prefill_grant schedules; 0 for other models.
+        self._mamba_mm_block_size = mamba_block_size or 0
+        # Tokens, and tokens plus draft slots, granted through
+        # _mamba_block_aligned_split in the current step.
+        self._step_granted_tokens = 0
+        self._step_granted_rows = 0
+        self._warned_mm_split = False
         self._prefill_chunk_alignment = (
-            get_tt_prefill_chunk_alignment(self.vllm_config)
+            get_tt_prefill_chunk_alignment(self.vllm_config, mamba_block_size)
             if self.scheduler_config.enable_chunked_prefill
             else 0
         )
@@ -418,6 +505,24 @@ class TTScheduler(AsyncScheduler):
             _validate_prefill_chunk_alignment(
                 self._prefill_chunk_alignment, self.scheduler_config
             )
+            # With fine-grained Mamba prefix hits vLLM's block-aligned split
+            # also ends a prefill chunk at the prompt's last multiple of
+            # hash_block_size. _align_prefill_chunk_end floors a chunk end off
+            # the alignment grid down to the grid, so a chunk that starts on
+            # the last grid point below such a stop gets no tokens and the
+            # request never finishes its prefill.
+            if (
+                getattr(self, "mamba_partial_cache_hit", False)
+                and self.hash_block_size % self._prefill_chunk_alignment
+            ):
+                raise ValueError(
+                    f"cache_config.prefix_match_unit={self.hash_block_size} "
+                    "with mamba_cache_mode 'align' makes vLLM end prefill "
+                    "chunks on multiples of it, off the grid of "
+                    "additional_config['tt']['prefill_chunk_alignment']="
+                    f"{self._prefill_chunk_alignment}. Set prefix_match_unit "
+                    "to a multiple of the alignment."
+                )
             logger.info(
                 "TT scheduler: partial prefill chunks end on %d-token boundaries",
                 self._prefill_chunk_alignment,
@@ -540,7 +645,19 @@ class TTScheduler(AsyncScheduler):
         normally; the caller is not told. Because the change is silent, the
         Rust frontend stays refused: it would send all traffic down this path
         instead of rejecting unsupported requests.
+
+        A multimodal request of a model with ``MambaSpec`` layers never reads
+        the prefix cache. vLLM's ``strip_covered_mm_data`` drops the pixels of
+        an item a prefix-cache hit covers, and such a model computes the M-RoPE
+        positions and vision rows of a prompt from position 0. vLLM still
+        caches the request's blocks: their hashes carry the item identifiers
+        from the first item on, so only the text before the first item can
+        match another request.
         """
+        if getattr(self, "_mamba_mm_block_size", 0) and request.mm_features:
+            # Request.__init__ derives the flag from the sampling parameters;
+            # the KV cache manager reads it at the prefix-cache lookup.
+            request.skip_reading_prefix_cache = True
         if self._is_block_output_model:
             existing = self.requests.get(request.request_id)
             if existing is not None and existing.streaming_queue is None:
@@ -805,29 +922,145 @@ class TTScheduler(AsyncScheduler):
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
     ) -> int:
-        if getattr(self, "_base_need_mamba_split", False):
-            num_new_tokens = super()._mamba_block_aligned_split(
-                request,
-                num_new_tokens,
-                num_new_local_computed_tokens,
-                num_external_computed_tokens,
-            )
         start = (
             request.num_computed_tokens
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
-        return self._align_prefill_chunk_end(request, start, num_new_tokens)
+        grant = self._multimodal_prefill_grant(request, start, num_new_tokens)
+        if grant is None:
+            if getattr(self, "_base_need_mamba_split", False):
+                num_new_tokens = super()._mamba_block_aligned_split(
+                    request,
+                    num_new_tokens,
+                    num_new_local_computed_tokens,
+                    num_external_computed_tokens,
+                )
+            grant = self._align_prefill_chunk_end(request, start, num_new_tokens)
+        if grant > 0:
+            self._step_granted_tokens = getattr(self, "_step_granted_tokens", 0) + grant
+            self._step_granted_rows = (
+                getattr(self, "_step_granted_rows", 0) + grant + self._draft_slots()
+            )
+        return grant
+
+    def _draft_slots(self) -> int:
+        """Input rows vLLM takes out of ``max_num_batched_tokens`` for each
+        scheduled request beyond its tokens."""
+        spec = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
+        if spec is None:
+            return 0
+        return int(getattr(spec, "max_num_new_slots_for_drafting", 0) or 0)
+
+    def _multimodal_prefill_grant(
+        self, request: Request, start: int, num_new_tokens: int
+    ) -> int | None:
+        """Tokens to grant the multimodal part of a prefill of a model with
+        ``MambaSpec`` layers, or ``None`` for any other chunk.
+
+        Such a model starts a multimodal prompt at position 0 (``add_request``
+        keeps the request off the prefix cache) and builds the M-RoPE positions
+        and vision rows of a step from the step's own tokens, so a chunk must
+        not end inside a multimodal item. The first chunk covers every item:
+
+        - the whole rest of the request when it fits what is left of this step,
+          past ``long_prefill_token_threshold``, which vLLM applied before this
+          hook. What is left is counted from this step's grants through this
+          hook (tokens, and tokens plus draft slots). In a prefill step every
+          scheduled request passes here, and a grant vLLM later shrinks or
+          drops still counts, so a grant never overdraws vLLM's budgets;
+        - when it fits an empty step but not this one, 0: vLLM stops admitting
+          for this step or skips the running request;
+        - when it is longer than an empty step, which only a request replayed
+          after preemption reaches (it carries its output tokens, and
+          ``TTPlatform.validate_request`` rejects a longer prompt), the longest
+          chunk that fits this step and ends on a KV block boundary at or after
+          the end of the last item, or 0 to wait for a step with room.
+
+        The chunks after the last item are text and take the ordinary rules.
+        """
+        block = getattr(self, "_mamba_mm_block_size", 0)
+        if not block or num_new_tokens <= 0 or not request.mm_features:
+            return None
+        items_end = max(
+            f.mm_position.offset + f.mm_position.length for f in request.mm_features
+        )
+        if start >= items_end:
+            return None
+        tokens_left = self.max_num_scheduled_tokens - self._step_granted_tokens
+        rows_left = (
+            self.scheduler_config.max_num_batched_tokens - self._step_granted_rows
+        )
+        drafts = self._draft_slots()
+        room = min(tokens_left, rows_left - drafts)
+        remaining = request.num_tokens - start
+        if remaining <= room:
+            return remaining
+        step = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens - drafts,
+        )
+        if remaining <= step:
+            return 0
+        first_end = -(-items_end // block) * block
+        if first_end - start <= step:
+            end = (start + room) // block * block
+            return end - start if end >= first_end else 0
+        if not getattr(self, "_warned_mm_split", False):
+            self._warned_mm_split = True
+            logger.warning(
+                "TT scheduler: request %s has multimodal items up to token %d, "
+                "past what one step from token %d holds (%d tokens); its "
+                "prefill is split inside an item, which a model with MambaSpec "
+                "layers cannot compute. TTPlatform.validate_request rejects "
+                "such a prompt; this request skipped it.",
+                request.request_id,
+                items_end,
+                start,
+                step,
+            )
+        return None
+
+    def _try_schedule_encoder_inputs(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        shift_computed_tokens: int = 0,
+    ) -> tuple[list[int], int, int, list[int]]:
+        """vLLM's encoder scheduling, all or nothing for a model with
+        ``MambaSpec`` layers.
+
+        When the encoder cache or this step's encoder budget cannot take an
+        item of the chunk, vLLM shortens the chunk to end before that item. A
+        multimodal chunk of a model with ``MambaSpec`` layers must hold every
+        item (``_multimodal_prefill_grant``), so the request waits instead,
+        with nothing allocated in the encoder cache.
+        """
+        scheduled = super()._try_schedule_encoder_inputs(
+            request,
+            num_computed_tokens,
+            num_new_tokens,
+            encoder_compute_budget,
+            shift_computed_tokens=shift_computed_tokens,
+        )
+        if getattr(self, "_mamba_mm_block_size", 0) and scheduled[1] < num_new_tokens:
+            return [], 0, encoder_compute_budget, []
+        return scheduled
 
     def _align_prefill_chunk_end(
         self, request: Request, start: int, num_new_tokens: int
     ) -> int:
         """Round a *partial* prefill chunk down so it ends on the alignment grid.
 
-        Chunks that finish the prompt, decode steps and multimodal prompts are
-        left alone. A new request whose aligned chunk would be empty waits for
-        the next step; a running request that cannot reach the grid ends its
-        chunk on a KV block instead, and waits a step if that is empty too.
+        Chunks that finish the prompt and decode steps are left alone, and so
+        are multimodal prompts of a model without ``MambaSpec`` layers (the
+        multimodal part of a prompt of a model with them never reaches here;
+        see ``_multimodal_prefill_grant``). A new request whose aligned chunk
+        would be empty waits for the next step; a running request that cannot
+        reach the grid ends its chunk on a KV block instead, and waits a step
+        if that is empty too.
         """
         align = getattr(self, "_prefill_chunk_alignment", 0)
         if align <= 1 or num_new_tokens <= 0:
@@ -837,8 +1070,9 @@ class TTScheduler(AsyncScheduler):
         # only a chunk that reaches the end of the sequence is the last one.
         if end >= request.num_tokens:
             return num_new_tokens
-        if getattr(request, "mm_features", None) or getattr(
-            request, "has_encoder_inputs", False
+        if not getattr(self, "_mamba_mm_block_size", 0) and (
+            getattr(request, "mm_features", None)
+            or getattr(request, "has_encoder_inputs", False)
         ):
             return num_new_tokens
         aligned_end = end // align * align
@@ -869,6 +1103,8 @@ class TTScheduler(AsyncScheduler):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # NOTE: `throttle_prefills` accepted for interface compatibility with the base
         #        scheduler but unused - TT separates prefill/decode explicitly.
+        self._step_granted_tokens = 0
+        self._step_granted_rows = 0
         has_pending_prefill = self._has_pending_prefill()
         # A partial prefill occupies ``running`` but cannot produce a decode
         # token, so it must not make the decode fallback below look viable.
@@ -893,6 +1129,36 @@ class TTScheduler(AsyncScheduler):
             result = super().schedule()
             return self._finalize_scheduler_output(result, is_decode=True)
 
+        result = self._schedule_default_mode(has_pending_prefill, has_running_decode)
+        self._unreleased_step = (
+            result if getattr(result, _TT_OUTPUT_FRAME_REQ_IDS_ATTR, ()) else None
+        )
+        return result
+
+    def _schedule_default_mode(
+        self, has_pending_prefill: bool, has_running_decode: bool
+    ) -> SchedulerOutput:
+        deferred = getattr(self, "_deferred_prefill", None)
+        # Under a pause in mode "keep" (PAUSED_ALL) the base scheduler schedules
+        # nothing, but the engine still calls schedule() while finished
+        # requests wait to be reported; the kept prefill waits for the pause
+        # to end as well.
+        if deferred is not None and self.pause_state != PauseState.PAUSED_ALL:
+            # Finalized when it was kept; see _schedule_release_step.
+            self._deferred_prefill = None
+            return deferred
+        held = getattr(self, "_unreleased_step", None)
+        if (
+            held is not None
+            and self.scheduler_config.async_scheduling
+            and scheduler_output_has_prefill_work(held)
+        ):
+            # Whatever comes next would run before the engine commits the
+            # prefill; see _schedule_release_step.
+            return self._finalize_scheduler_output(
+                self._schedule_release_step(), is_decode=False
+            )
+
         # Default mode:
         # Prefer prefill whenever prefill work is pending, so new requests are
         # admitted and partial prefills advance.
@@ -909,7 +1175,26 @@ class TTScheduler(AsyncScheduler):
                 )
                 result = self._schedule_decode_only()
                 return self._finalize_scheduler_output(result, is_decode=True)
+            # A held step here is a decode or a verify.
+            release_step = (
+                self._schedule_release_step()
+                if held is not None and self.scheduler_config.async_scheduling
+                else None
+            )
             prefill_result = self._schedule_prefill_only()
+            if release_step is not None:
+                if prefill_result.total_num_scheduled_tokens > 0:
+                    self._decode_interleave.record_step(
+                        is_decode=False, prefill_pending=True
+                    )
+                    release_step = self._finalize_scheduler_output(
+                        release_step, is_decode=False
+                    )
+                    self._deferred_prefill = self._finalize_scheduler_output(
+                        prefill_result, is_decode=False
+                    )
+                    return release_step
+                _carry_cleanup(release_step, prefill_result)
             # If prefill cannot make progress (e.g. KV pressure), do not stall
             # decode. Fall back to decode-only so running requests can advance
             # and free capacity for a later prefill admission.
@@ -918,17 +1203,7 @@ class TTScheduler(AsyncScheduler):
                     is_decode=True, prefill_pending=True
                 )
                 result = self._schedule_decode_only()
-                # Even an empty prefill pass drains upstream cleanup events.
-                # The runner must receive them with the replacement decode.
-                result.finished_req_ids |= prefill_result.finished_req_ids
-                result.free_encoder_mm_hashes = (
-                    prefill_result.free_encoder_mm_hashes
-                    + result.free_encoder_mm_hashes
-                )
-                if prefill_result.preempted_req_ids:
-                    result.preempted_req_ids = (
-                        result.preempted_req_ids or set()
-                    ) | prefill_result.preempted_req_ids
+                _carry_cleanup(prefill_result, result)
                 return self._finalize_scheduler_output(result, is_decode=True)
             self._decode_interleave.record_step(is_decode=False, prefill_pending=True)
             return self._finalize_scheduler_output(prefill_result, is_decode=False)
@@ -952,7 +1227,11 @@ class TTScheduler(AsyncScheduler):
         pending_reset_discards = getattr(
             self, "_pending_forced_reset_discard_counts", {}
         )
-        if pending_reset_discards:
+        # A reset while a prefill is kept counts the frames that prefill
+        # reserved. The runner can discard a frame only after the step that
+        # produces it has run, so the counts wait for a step handed out after
+        # the kept prefill.
+        if pending_reset_discards and getattr(self, "_deferred_prefill", None) is None:
             set_tt_forced_reset_discard_counts(scheduler_output, pending_reset_discards)
             self._pending_forced_reset_discard_counts = {}
         return scheduler_output
@@ -1013,6 +1292,61 @@ class TTScheduler(AsyncScheduler):
             if partial_prefills:
                 self.running.extend(partial_prefills)
         return result
+
+    def _schedule_release_step(self) -> SchedulerOutput:
+        """Schedule an empty step that lets the engine commit the held step.
+
+        Under async scheduling ``EngineCore.step_with_batch_queue`` commits a
+        step's output (``update_from_output``) only after it has scheduled and
+        executed the next step. The engine executes this empty step instead;
+        its two-entry batch queue is then full, so it commits the held step
+        (``_unreleased_step``) before it returns. ``_schedule_default_mode``
+        returns it in two cases.
+
+        The held step is a prefill. ``TTModelRunner`` ran it to the end inside
+        ``execute_model``, so its tokens are ready, and any next step would
+        hold them back for its own ``execute_model``: a whole prefill, or the
+        build and submission of a decode or verify, which after a prefill
+        rebuilds its full inputs. A prefill chunk that does not complete its
+        prompt produces no output, is never held, and is not followed by this
+        step.
+
+        The held step is a decode or a verify and a prefill comes next. The
+        decode's tokens would wait for the whole prefill. Only the prefill
+        pass can tell whether a prefill happens, so ``_schedule_default_mode``
+        runs it right after this pass. When it schedules tokens, the prefill
+        is kept in ``_deferred_prefill`` and the next ``schedule()`` call
+        returns it. When it schedules nothing, there is no prefill to go ahead
+        of, so this step is not returned and ``_carry_cleanup`` adds what it
+        drained to the step returned instead; running decodes then keep their
+        overlap with the engine. Running this pass first keeps that cleanup
+        ahead of the prefill, in the order the runner receives the two steps.
+
+        Between the two calls the engine commits the held step and handles
+        client calls: aborts, pauses and prefix-cache resets. The kept prefill
+        is finalized when it is kept and handed out unchanged, and while it is
+        kept ``_finalize_scheduler_output`` holds back forced-reset discard
+        counts: a reset in between counts the frames the prefill reserved, and
+        the runner can discard them only after the prefill has run. A request
+        aborted in between is still prefilled; the runner drops it with the
+        next step's ``finished_req_ids``. Under a pause in mode "keep" the
+        prefill is not handed out until the pause ends.
+
+        Every queue is hidden, so the base scheduler schedules nothing and
+        preempts nothing, and the step carries only what the pass drains.
+        """
+        saved_waiting = self.waiting
+        saved_kv_holding = self.kv_holding_waiting
+        saved_running = self.running
+        self.waiting = create_request_queue(self.policy)
+        self.kv_holding_waiting = create_request_queue(self.policy)
+        self.running = []
+        try:
+            return super().schedule()
+        finally:
+            self.waiting = saved_waiting
+            self.kv_holding_waiting = saved_kv_holding
+            self.running = saved_running
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
@@ -1081,6 +1415,7 @@ class TTScheduler(AsyncScheduler):
         on its own SchedulerOutput because update_from_output must reconcile a
         commit against the decision that produced it.
         """
+        self._drop_admission_spec_padding(scheduler_output)
         super()._update_after_schedule(scheduler_output)
         output_frame_req_ids = tuple(
             req_id
@@ -1179,6 +1514,59 @@ class TTScheduler(AsyncScheduler):
             decisions[req_id] = block_step
         set_tt_block_step_decisions(scheduler_output, decisions)
 
+    def _drop_admission_spec_padding(self, scheduler_output: SchedulerOutput) -> None:
+        """Schedule a request admitted with one uncomputed token for that token.
+
+        With speculative decoding on, ``Scheduler.schedule`` pads a request
+        that it admits from a waiting queue with exactly one uncomputed token,
+        such as a new request whose prefix-cache hit covers all but its last
+        token or a preempted request that resumes with such a hit: it schedules
+        ``1 + num_spec_tokens`` tokens and lists ``[-1] * num_spec_tokens`` for
+        the request in ``scheduled_spec_decode_tokens``. It skips the padding
+        in a few cases, among them a step that scheduled a partial prefill
+        before the request. The padding keeps upstream's GPU runner on a
+        uniform decode shape for its CUDA graph: that runner clamps the ``-1``
+        input ids to 0, its rejection sampler rejects every ``-1`` draft, so
+        the request's token comes from its last real token, and
+        ``update_from_output`` rolls ``num_computed_tokens`` back by the
+        rejected drafts.
+
+        ``TTModelRunner`` runs every new and resumed request as a prefill, and
+        a prefill verifies no drafts: it would prefill ``num_spec_tokens``
+        positions past the request's last token from stale token ids and sample
+        the next token after the last of them. So the padding is removed here,
+        before the base class adds the scheduled tokens to
+        ``num_computed_tokens`` and to the asynchronous output placeholders.
+        The KV blocks vLLM allocated for the padded positions stay with the
+        request; those positions follow its last token, and only its own later
+        steps write them.
+        """
+        drafts_by_req = scheduler_output.scheduled_spec_decode_tokens
+        if not drafts_by_req:
+            return
+        admitted = {new.req_id for new in scheduler_output.scheduled_new_reqs}
+        admitted |= scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        for req_id in sorted(admitted & drafts_by_req.keys()):
+            drafts = drafts_by_req[req_id]
+            request = self.requests[req_id]
+            scheduled = scheduler_output.num_scheduled_tokens[req_id]
+            if (
+                any(token != PLACEHOLDER_TOKEN_ID for token in drafts)
+                or scheduled != 1 + len(drafts)
+                or request.num_computed_tokens + 1 != request.num_tokens
+            ):
+                raise RuntimeError(
+                    f"request {req_id} was admitted with {scheduled} scheduled "
+                    f"tokens and drafts {drafts}, with "
+                    f"{request.num_computed_tokens} of its {request.num_tokens} "
+                    "tokens computed; vLLM gives an admitted request drafts "
+                    "only as the padding of its one uncomputed token, which is "
+                    "all TTScheduler can remove"
+                )
+            del drafts_by_req[req_id]
+            scheduler_output.num_scheduled_tokens[req_id] = 1
+            scheduler_output.total_num_scheduled_tokens -= len(drafts)
+
     def _spec_frontier_ok(self, measured_len: int) -> bool:
         """Whether the model arms a session for a prefill of ``measured_len``.
 
@@ -1272,7 +1660,8 @@ class TTScheduler(AsyncScheduler):
         """Bind this step's block-step decisions before the base loop commits
         its outputs, so ``_update_request_with_output`` reads the decision that
         produced THIS output rather than a later schedule's overwrite, and
-        consume only the output frames this scheduled step reserved."""
+        consume only the output frames this scheduled step reserved. A
+        committed step is no longer the held step (``_schedule_release_step``)."""
         if self._is_block_output_model:
             self._committing_block_step_decisions = get_tt_block_step_decisions(
                 scheduler_output
@@ -1282,6 +1671,8 @@ class TTScheduler(AsyncScheduler):
         finally:
             self._committing_block_step_decisions = {}
             self.tt_release_output_frames(scheduler_output)
+            if scheduler_output is getattr(self, "_unreleased_step", None):
+                self._unreleased_step = None
 
     def tt_release_output_frames(self, scheduler_output: SchedulerOutput) -> None:
         """Release the output frames ``scheduler_output`` reserved.
