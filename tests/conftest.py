@@ -20,6 +20,19 @@ _TT_PLATFORM_CONFIG_ATTRS = (
 
 
 @pytest.fixture(autouse=True)
+def host_top_k_top_p_without_triton(monkeypatch):
+    # vLLM's apply_top_k_top_p takes Triton whenever the package imports, on
+    # any device. The references and harnesses here run vLLM's own Sampler on
+    # CPU logits under the TT platform, which a venv with CUDA and Triton would
+    # send to a GPU kernel that fails in num_compute_units. Pin them to the
+    # PyTorch path a Triton-free host takes; the plugin's own host sampler does
+    # not read the flag (test_host_logits_never_take_the_triton_filter).
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", False)
+
+
+@pytest.fixture(autouse=True)
 def reset_tt_platform_class_state():
     # Deferred: importing the platform from conftest runs before vLLM has
     # finished resolving its platform plugins, and that import is circular.
