@@ -77,3 +77,52 @@ def test_fallback_keeps_global_and_request_rng_state(kind):
     assert torch.equal(torch.get_rng_state(), global_final)
     assert all(torch.equal(gen.get_state(), final[i]) for i, gen in generators.items())
     assert parallel._sampling_pool is None
+
+
+@pytest.mark.parametrize("path", ["seeded", "fallback"])
+@pytest.mark.parametrize("filters", ["top_k", "top_p", "both"])
+def test_host_logits_never_take_the_triton_filter(monkeypatch, path, filters):
+    # vLLM's apply_top_k_top_p takes Triton whenever the package imports, on
+    # any device. A host with CUDA and Triton must still filter these CPU
+    # logits on the PyTorch path, with the same result a Triton-free host gets.
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    batch = 4
+    torch.manual_seed(31)
+    logits = torch.randn(batch, 4101)
+    k = torch.tensor([5, 80, 4101, 1]) if filters != "top_p" else None
+    p = torch.tensor([0.9, 0.5, 1.0, 0.99]) if filters != "top_k" else None
+    if path == "seeded":
+        seeds = {i: torch.Generator().manual_seed(7 + i) for i in range(batch)}
+    else:
+        seeds = {1: torch.Generator().manual_seed(7)}
+    copies = {
+        i: torch.Generator().set_state(gen.get_state()) for i, gen in seeds.items()
+    }
+
+    # The reference is the Triton-free host's path, also in a venv with Triton.
+    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", False)
+    global_state = torch.get_rng_state().clone()
+    expected, expected_scores = TopKTopPSampler("processed_logits").forward_native(
+        logits.clone(), seeds, k, p
+    )
+    torch.set_rng_state(global_state)
+
+    def triton_filter(*args, **kwargs):
+        raise NotImplementedError("num_compute_units on the TT platform")
+
+    # Built first: with HAS_TRITON the constructor registers Triton warmups,
+    # whose kernels a Triton-free test venv does not define.
+    sampler = TTTopKTopPSampler("processed_logits")
+    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", True)
+    monkeypatch.setattr(
+        topk_topp_sampler, "apply_top_k_top_p_triton", triton_filter, raising=False
+    )
+    try:
+        actual, actual_scores = sampler(logits.clone(), copies, k, p)
+    finally:
+        if sampler._sampling_pool is not None:
+            sampler._sampling_pool.shutdown()
+    assert (sampler._sampling_pool is not None) == (path == "seeded")
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual_scores, expected_scores)

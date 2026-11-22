@@ -10,12 +10,31 @@ from dataclasses import dataclass
 from threading import Lock
 
 import torch
+from vllm.platforms import current_platform
 from vllm.v1.sample.ops.topk_topp_sampler import (
     TopKTopPSampler,
-    apply_top_k_top_p,
+    apply_top_k_top_p_pytorch,
+    random_sample,
     sample_with_exponential_noise,
 )
 from vllm.v1.sample.sampler import Sampler
+
+
+def apply_host_top_k_top_p(logits, k, p):
+    """vLLM's ``apply_top_k_top_p`` without its Triton branch.
+
+    The dispatcher takes Triton whenever the package is importable, whatever
+    the tensor's device. These logits are host tensors on a TT platform, so a
+    host that also has CUDA and Triton (a GPU for the vision tower) would
+    launch a GPU kernel on CPU data and fail in ``num_compute_units``. The
+    PyTorch branch is the one every Triton-free host already takes, with the
+    same ``allow_cpu_sync`` the dispatcher would pass it.
+    """
+    if k is None and p is None:
+        return logits
+    return apply_top_k_top_p_pytorch(
+        logits, k, p, allow_cpu_sync=current_platform.is_cpu()
+    )
 
 
 @dataclass
@@ -62,12 +81,24 @@ class TTTopKTopPSampler(TopKTopPSampler):
             or len({id(gen) for gen in generators.values()}) != batch
             or any(gen.device.type != "cpu" for gen in generators.values())
         ):
-            return super().forward_native(logits, generators, k, p)
+            return self._forward_unbatched(logits, generators, k, p)
 
         # A request generator may move to a different batch row. Cache by the
         # generator itself, and verify its complete state before reusing noise.
         with self._sampling_lock:
             return self._sample_seeded(logits, generators, k, p)
+
+    def _forward_unbatched(self, logits, generators, k, p):
+        # TopKTopPSampler.forward_native, filtering through the host path
+        # rather than the dispatching apply_top_k_top_p.
+        logits = apply_host_top_k_top_p(logits, k, p)
+        scores = None
+        if self.logprobs_mode == "processed_logits":
+            scores = logits
+        elif self.logprobs_mode == "processed_logprobs":
+            scores = logits.log_softmax(dim=-1, dtype=torch.float32)
+        probs = logits.softmax(dim=-1, dtype=torch.float32)
+        return random_sample(probs, generators, self.use_fp64_gumbel), scores
 
     def _sample_seeded(self, logits, generators, k, p):
         batch, vocab = logits.shape
@@ -103,7 +134,7 @@ class TTTopKTopPSampler(TopKTopPSampler):
         noise_and_states = [entry.future.result() for entry in prepared]
 
         def sample_row(row):
-            values = apply_top_k_top_p(
+            values = apply_host_top_k_top_p(
                 logits[row : row + 1],
                 k[row : row + 1] if k is not None else None,
                 p[row : row + 1] if p is not None else None,
