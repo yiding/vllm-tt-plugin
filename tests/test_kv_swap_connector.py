@@ -183,11 +183,12 @@ class Engine:
         """The scheduler admits a waiting request: the hit, then its blocks."""
         hit, load_async = self.scheduler.get_num_new_matched_tokens(request, 0)
         assert load_async is False
-        request.num_computed_tokens = hit
         blocks = list(range(self.next_block, self.next_block + 64))
         self.next_block += 64
         request.block_ids = blocks
+        # as vLLM: the computed count moves after the connector hears of the blocks
         self.scheduler.update_state_after_alloc(request, None, hit)
+        request.num_computed_tokens = hit
         return hit
 
     def step(self, *, finished=(), preempted=(), work=None):

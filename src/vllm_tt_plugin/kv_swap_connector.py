@@ -61,8 +61,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorWorkerMetadata,
 )
-from vllm.logger import init_logger
 from vllm.v1.outputs import KVConnectorOutput
+
+from vllm_tt_plugin.logger import init_tt_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -72,7 +73,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
-logger = init_logger(__name__)
+logger = init_tt_logger(__name__)
 
 DEFAULT_HOST_GIB = 32.0
 
@@ -467,14 +468,14 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         if live is None:
             live = self._live[req_id] = _Live(request)
         if num_external_tokens > 0:
-            point = self._lookup(
-                request, request.num_computed_tokens - num_external_tokens
-            )
-            if point is None or point.position != request.num_computed_tokens:
+            # vLLM counts the request's computed tokens after this call: the
+            # point is the one get_num_new_matched_tokens found
+            cached = self._lookups.get(req_id)
+            point = None if cached is None else cached[2]
+            if point is None or point.position != cached[1] + num_external_tokens:
                 raise TTHostSwapError(
                     f"request {req_id}: {num_external_tokens} external tokens "
-                    "allocated but no point ends at "
-                    f"{request.num_computed_tokens}"
+                    f"allocated, the lookup found {cached}"
                 )
             point.pins += 1
             point.stamp = self._tick()
@@ -679,6 +680,19 @@ class TTHostSwapConnector(KVConnectorBase_V1):
             self._points[point.entry] = point
         for entry in job.entries:  # the job's own references
             self._unref_block(entry)
+        logger.info(
+            "TT host swap: %s %s at %d: %d blocks copied, %d inherited, points %s; "
+            "%d indexed, %.2f of %.1f GiB",
+            req_id,
+            job.reason,
+            job.position,
+            len(job.copied),
+            len(job.entries) - len(job.copied),
+            sorted(int(p["position"]) for p in job.points),
+            len(self._points),
+            self._used / (1 << 30),
+            self.capacity / (1 << 30),
+        )
         self._lookups.clear()
         if job.reason == "finished" or request is None:
             self._release_live(req_id)
