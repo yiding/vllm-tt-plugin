@@ -79,6 +79,7 @@ from vllm_tt_plugin.model_input import (
     live_row_index,
     penalty_history,
     penalty_prompt_ids,
+    prefill_reads_whole_sequence,
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.platform import TTPlatform
@@ -2592,6 +2593,7 @@ class TTModelRunner:
         spec_drafts: torch.Tensor | None = None
         spec_mode: str | None = None
         spec_min_tokens: dict[int, tuple[int, tuple[int, ...]]] | None = None
+        sequence_lens: np.ndarray | None = None
         if is_prompt:
             # num_computed_tokens for each request is the input position
             # (=computed previously and cached)
@@ -2623,6 +2625,9 @@ class TTModelRunner:
                 self._output_tokens_per_step,
             )
             max_prefill_tokens = int(prompt_lens.max())
+            if prefill_reads_whole_sequence(getattr(self, "model", None)):
+                sequence_lens = input_batch.num_tokens[req_indices].astype(np.int64)
+                max_prefill_tokens = max(max_prefill_tokens, int(sequence_lens.max()))
             input_tokens = input_batch.token_ids_cpu_tensor[
                 req_indices, :max_prefill_tokens
             ]
@@ -2959,6 +2964,7 @@ class TTModelRunner:
             # state. Stateless models ignore it.
             prefill_empty_slots=prefill_empty_slots,
             intermediate_prefill_mask=intermediate_prefill_mask,
+            sequence_lens=sequence_lens,
             defer_device_sampling=defer_device_sampling,
             structured_output_req_ids=structured_output_req_ids,
             grammar_row_req_ids=tuple(row_req_ids)
@@ -4362,6 +4368,9 @@ class TTModelRunner:
             kwargs["page_tables_per_layer"] = model_input.block_tables_per_layer
         if model_input.mamba_state is not None:
             kwargs["mamba_state"] = model_input.mamba_state
+        sequence_lens = getattr(model_input, "sequence_lens", None)
+        if sequence_lens is not None:
+            kwargs["sequence_lens"] = sequence_lens
         kwargs.update(model_input.multi_modal_kwargs)
         if model_input.stage_inputs is not None:
             kwargs["stage_inputs"] = model_input.stage_inputs

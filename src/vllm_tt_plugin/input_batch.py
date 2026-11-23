@@ -30,6 +30,7 @@ from vllm_tt_plugin.model_input import (
     TTCompactedHostLogits,
     TTModelInput,
     TTSamplingParams,
+    prefill_reads_whole_sequence,
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
@@ -1560,6 +1561,10 @@ class TTLaneInputBatch(InputBatch):
             runner._output_tokens_per_step,
         )
         max_prefill = int(prompt_lens.max())
+        sequence_lens = None
+        if prefill_reads_whole_sequence(getattr(runner, "model", None)):
+            sequence_lens = lane_batch.num_tokens[rows_np].astype(np.int64)
+            max_prefill = max(max_prefill, int(sequence_lens.max()))
         input_tokens = lane_batch.token_ids_cpu_tensor[rows_np, :max_prefill]
 
         block_tables_per_group = lane_batch.slot_block_tables(
@@ -1639,6 +1644,7 @@ class TTLaneInputBatch(InputBatch):
                 else None
             ),
             intermediate_prefill_mask=intermediate_prefill_mask,
+            sequence_lens=sequence_lens,
             defer_device_sampling=False,
             structured_output_req_ids=structured_output_req_ids,
             grammar_row_req_ids=tuple(

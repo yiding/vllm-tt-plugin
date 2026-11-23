@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin import input_batch as input_batch_module
 from vllm_tt_plugin.input_batch import InputBatch
+from vllm_tt_plugin.model_input import prefill_reads_whole_sequence
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.worker import TTWorker
 
@@ -273,6 +274,56 @@ def test_resumed_replay_past_prompt_length_remains_prefill():
         num_computed_tokens + num_scheduled_tokens
     ]
     assert model_input.intermediate_prefill_mask.tolist() == [True]
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_a_chunk_carries_the_whole_sequence_only_when_the_model_reads_it(
+    declared: bool,
+):
+    """``prefill_reads_whole_sequence``: tokens past the chunk, and the length."""
+    batch, request = _batch_with_one_request(
+        prompt_len=8, output_len=0, num_computed_tokens=2
+    )
+    runner = _fake_runner(batch, request)
+    runner.model = SimpleNamespace(
+        model_capabilities={"prefill_reads_whole_sequence": declared}
+    )
+
+    model_input = _prepare(runner, ("r", 3, 2, 0))
+
+    assert model_input.prompt_lens.tolist() == [5]
+    assert model_input.input_positions.tolist() == [2]
+    assert model_input.intermediate_prefill_mask.tolist() == [True]
+    if declared:
+        assert model_input.sequence_lens.tolist() == [8]
+        assert model_input.input_tokens.tolist() == [list(range(8))]
+    else:
+        assert model_input.sequence_lens is None
+        assert model_input.input_tokens.tolist() == [list(range(5))]
+
+
+def test_a_resumed_replay_reads_its_outputs_as_part_of_the_sequence():
+    batch, request = _batch_with_one_request(
+        prompt_len=4, output_len=6, num_computed_tokens=5
+    )
+    runner = _fake_runner(batch, request)
+    runner.model = SimpleNamespace(
+        model_capabilities={"prefill_reads_whole_sequence": True}
+    )
+
+    model_input = _prepare(runner, ("r", 3, 5, 6))
+
+    assert model_input.prompt_lens.tolist() == [8]
+    assert model_input.sequence_lens.tolist() == [10]
+    assert model_input.input_tokens.tolist() == [list(range(10))]
+
+
+def test_the_whole_sequence_declaration_is_read_from_the_model():
+    model = SimpleNamespace(model_capabilities={})
+    assert prefill_reads_whole_sequence(model) is False
+    model.model_capabilities["prefill_reads_whole_sequence"] = True
+    assert prefill_reads_whole_sequence(model) is True
+    assert prefill_reads_whole_sequence(None) is False
 
 
 # endregion Prefill classification

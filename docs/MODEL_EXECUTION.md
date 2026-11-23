@@ -138,7 +138,7 @@ Under the [decode reload contract](DECODE_RELOAD_CONTRACT.md), `mamba_state` is 
 
 | Keyword | Meaning |
 |---|---|
-| `tokens` | CPU integer tensor `[B, T]`, containing token history from position 0 through the largest scheduled chunk end. |
+| `tokens` | CPU integer tensor `[B, T]`, containing token history from position 0 through the largest scheduled chunk end; for a model declaring `prefill_reads_whole_sequence`, through the longest row's whole sequence. |
 | `start_pos` | One absolute chunk start per row. Front-packed prefill supplies a NumPy array; lane-DP supplies a torch tensor. |
 | `prompt_lens` | One exclusive chunk end per row, supplied as a NumPy array. `prompt_lens[i]` is not the chunk length. |
 | `page_table`, `kv_cache` | Block addresses and the object returned by the adapter's KV allocator. |
@@ -147,6 +147,7 @@ Under the [decode reload contract](DECODE_RELOAD_CONTRACT.md), `mamba_state` is 
 | `page_tables_per_layer` | Supplied for multiple KV groups, as described above. |
 | `mamba_state` | Supplied for `MambaSpec` groups: a `MambaStepState`, one `MambaGroupState` per group. See [recurrent state blocks](#recurrent-state-blocks). |
 | `sampling_params` | Supplied only when this prefill uses device sampling. See the sampling section. |
+| `sequence_lens` | Supplied only when the model declares `prefill_reads_whole_sequence`: one whole sequence length per row, as a NumPy `int64` array (the prompt, plus the output tokens a resumed request replays). `prompt_lens[i] < sequence_lens[i]` marks an intermediate chunk. |
 | `stage_inputs` | Supplied only when the model declares `supports_stage_inputs`. One entry per row: the request's stage payload as a plain dict, or `None`. The same payload arrives with every prefill of a request, so a chunked or resumed prefill sees it again. Decode receives none; see [stage inputs](MODEL_LIFECYCLE.md#stage-inputs). |
 
 For row `i`, `prefill_forward` computes
@@ -154,6 +155,16 @@ For row `i`, `prefill_forward` computes
 `prompt_lens[i]=192` request 64 tokens while retaining absolute positions.
 Prefix-cache hits and resumed requests can also have nonzero `start_pos`.
 Resume prefill can replay generated tokens to rebuild KV state.
+
+A model that declares `prefill_reads_whole_sequence` still computes only
+`tokens[i, start_pos[i]:prompt_lens[i]]` (vLLM allocates KV blocks for the
+scheduled chunk alone), but may read the rest of the row's sequence, which is
+fixed for the request: a prefill that runs a plan over the whole prompt, such
+as a layer-major pass schedule, needs the prompt's end to place a chunk inside
+that plan, and an intermediate chunk carries no other sign of it. It may also
+carry work over: compute less than the chunk in one step and the rest in the
+request's next prefill step, as long as the chunk that ends the sequence
+computes everything.
 
 The model adapter returns host logits `[B, 1, V]` for host sampling, or sampled
 token IDs for device sampling. The plugin has no separate prefill readback

@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.v1.sample.logits_processor import LogitsProcessors
 
@@ -208,6 +209,14 @@ class TTModelInput:
     # ``None`` for decode.
     intermediate_prefill_mask: torch.Tensor | None = None
 
+    # Prefill only, and only for a model declaring
+    # ``model_capabilities['prefill_reads_whole_sequence']``: each row's whole
+    # sequence length (prompt plus any output tokens a resumed request
+    # replays), the position its prefill chunks run towards. ``input_tokens``
+    # then holds every row's whole sequence, not only up to ``prompt_lens``.
+    # ``None`` otherwise.
+    sequence_lens: np.ndarray | None = None
+
     # Request id per live forward row. A prefill build can drop rows, so
     # forward row order is not recoverable from the persistent batch;
     # sample-time consumers must resolve rows through this. A lane decode
@@ -307,3 +316,18 @@ def penalty_prompt_ids(prompt_tokens: torch.Tensor, vocab_size: int) -> torch.Te
     """
     ids = prompt_tokens.to(torch.int64)
     return ids.masked_fill(ids == -1, vocab_size)
+
+
+def prefill_reads_whole_sequence(model: Any) -> bool:
+    """Whether ``model`` declares ``prefill_reads_whole_sequence``.
+
+    Such a model gets every prefill row's whole sequence in ``tokens`` and its
+    length in the ``sequence_lens`` keyword, whatever chunk the step schedules:
+    a prefill that runs a plan over the whole prompt (layer-major passes, say)
+    needs the prompt's end to place a chunk inside that plan, and an
+    intermediate chunk otherwise carries no sign of where the prompt ends.
+    ``prompt_lens`` and ``start_pos`` keep naming the chunk; the model still
+    computes only ``tokens[start_pos:prompt_lens]`` of each row.
+    """
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    return bool(capabilities.get("prefill_reads_whole_sequence", False))
