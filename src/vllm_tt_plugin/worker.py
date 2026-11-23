@@ -520,8 +520,48 @@ class TTWorker(WorkerBase):
         Every standard-DP rank owns its own TT mesh/KV cache, while
         single-process lane mode has only one rank. Without a token KV cache
         the config has no KV groups.
+
+        A KV connector (``--kv-transfer-config``) is created here, as vLLM's GPU
+        worker does, because it takes the ``kv_cache_config``; the runner
+        registers its model with it once the KV cache exists. Not through
+        ``ensure_kv_transfer_initialized``: that syncs over vLLM's TP group,
+        which a TT worker (one process for the whole mesh) does not create.
         """
+        kv_transfer_config = getattr(self.vllm_config, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.is_kv_transfer_instance
+        ):
+            from vllm.distributed.kv_transfer import kv_transfer_state
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+            from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+                KVConnectorRole,
+            )
+
+            if kv_transfer_state._KV_CONNECTOR_AGENT is None:
+                kv_transfer_state._KV_CONNECTOR_AGENT = (
+                    KVConnectorFactory.create_connector(
+                        config=self.vllm_config,
+                        role=KVConnectorRole.WORKER,
+                        kv_cache_config=kv_cache_config,
+                    )
+                )
         self.model_runner.initialize_kv_cache(kv_cache_config)
+
+    def get_kv_connector_handshake_metadata(self) -> dict | None:
+        """The worker connector's handshake for the scheduler's connector
+        (EngineCore asks every worker when a KV connector is configured)."""
+        from vllm.distributed.kv_transfer import (
+            get_kv_transfer_group,
+            has_kv_transfer_group,
+        )
+
+        if not has_kv_transfer_group():
+            return None
+        metadata = get_kv_transfer_group().get_handshake_metadata()
+        return None if metadata is None else {(0, 0): metadata}
 
     def update_max_model_len(self, max_model_len: int) -> None:
         # The engine calls this via collective_rpc when --max-model-len -1

@@ -530,6 +530,22 @@ def _carry_cleanup(earlier: SchedulerOutput, later: SchedulerOutput) -> None:
         later.preempted_req_ids = (
             later.preempted_req_ids or set()
         ) | earlier.preempted_req_ids
+    # A KV connector's metadata of the dropped pass (its saves of the requests
+    # that pass preempted or finished) goes with the step returned.
+    earlier_meta = getattr(earlier, "kv_connector_metadata", None)
+    if earlier_meta is not None:
+        later_meta = getattr(later, "kv_connector_metadata", None)
+        if later_meta is None:
+            later.kv_connector_metadata = earlier_meta
+        else:
+            follow = getattr(earlier_meta, "followed_by", None)
+            if follow is None:
+                raise ValueError(
+                    f"KV connector metadata {type(earlier_meta).__name__} of a "
+                    "dropped scheduler pass cannot be merged into the step's "
+                    "(it has no followed_by)"
+                )
+            later.kv_connector_metadata = follow(later_meta)
 
 
 class TTScheduler(AsyncScheduler):
@@ -1397,6 +1413,19 @@ class TTScheduler(AsyncScheduler):
             self.max_num_running_reqs = saved_max
             self.max_num_active_reqs = saved_active
         return result
+
+    def _preempt_request(
+        self, request: Request, timestamp: float, drop_stale_output: bool = False
+    ) -> None:
+        """Tell a KV connector that saves preempted requests
+        (``request_preempted``) before the base class frees the blocks."""
+        notify = getattr(self.connector, "request_preempted", None)
+        if notify is not None:
+            notify(
+                request,
+                list(self.kv_cache_manager.get_block_ids(request.request_id)[0]),
+            )
+        super()._preempt_request(request, timestamp, drop_stale_output)
 
     def get_request_counts(self) -> tuple[int, int]:
         """vLLM's counts, with the running decodes a prefill step hides.

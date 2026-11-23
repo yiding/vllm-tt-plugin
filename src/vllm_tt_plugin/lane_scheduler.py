@@ -289,7 +289,12 @@ class TTLaneCoordinator(SchedulerInterface):
         self._free_slots_by_lane: list[list[int]] = [
             list(range(self._per_lane_max)) for _ in range(self.num_lanes)
         ]
-        # No KV or encoder-cache connector on TT; EngineCore reads both.
+        # No KV or encoder-cache connector in lane mode; EngineCore reads both.
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            raise ValueError(
+                "a KV connector (--kv-transfer-config) is not supported with TT "
+                "lane-DP; run one lane per engine"
+            )
         self.connector: KVConnectorBase_V1 | None = None
         self.ec_connector: ECConnectorBase | None = None
         # One policy for the whole step, not one per lane. Every lane executes

@@ -68,6 +68,7 @@ from vllm_tt_plugin.input_batch import (
     clone_torch_generator,
     log_prefill_chunks,
 )
+from vllm_tt_plugin.kv_swap_connector import connect_runner, run_connector_step
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
@@ -795,6 +796,7 @@ class TTModelRunner:
             self._layer_to_group_idx = mapping  # type: ignore[assignment]
 
         self.kv_caches = self._allocate_kv_caches(kv_cache_config)
+        self._kv_connector = connect_runner(self)
 
     @staticmethod
     def _validate_kv_cache_groups(kv_cache_groups: list) -> None:
@@ -3428,6 +3430,20 @@ class TTModelRunner:
 
     @torch.no_grad()
     def execute_model(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> ModelRunnerOutput | None:
+        """Run the step, inside the KV connector's step when one is configured
+        (``kv_swap_connector.run_connector_step``)."""
+        connector = self.__dict__.get("_kv_connector")
+        if connector is None:
+            return TTModelRunner._execute_model_step(self, scheduler_output)
+        return run_connector_step(
+            self, connector, scheduler_output, TTModelRunner._execute_model_step
+        )
+
+    @torch.no_grad()
+    def _execute_model_step(
         self,
         scheduler_output: SchedulerOutput,
     ) -> ModelRunnerOutput | None:
