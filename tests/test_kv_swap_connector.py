@@ -68,6 +68,11 @@ class FakeSwap:
         self.reports = {"points": [], "loads": [], "unused": []}
         self.waits = 0
         self.saved_state_refused = False
+        self.queue = []  # (entry, block) saves not gathered yet
+        self.gathered = []  # entries gathered since the last wait
+        self.per_step = None  # pump's share of the queue (None: all)
+        self.device = {}  # block id -> its contents (absent: the block's id)
+        self.pumps = []  # (gathered entries, reused, needed, idle) per pump
 
     def describe(self):
         return {
@@ -80,6 +85,9 @@ class FakeSwap:
 
     def bind(self, slot_of):
         self.slot_of = slot_of
+
+    def reserve(self, nbytes):
+        self.reserved = nbytes
 
     def _point(self, req_id, entry, position, crc, kind, scope):
         point = {
@@ -102,11 +110,24 @@ class FakeSwap:
         return True
 
     def save_blocks(self, jobs):
-        for entry, block in jobs:
-            self.blocks[entry] = block
+        self.queue.extend(jobs)
+
+    def pump(self, *, reused=(), needed=(), idle=False):
+        reused, needed = set(reused), set(needed)
+        urgent = [job for job in self.queue if job[1] in reused or job[0] in needed]
+        rest = [job for job in self.queue if job not in urgent]
+        share = rest if idle or self.per_step is None else rest[: self.per_step]
+        take = urgent + share
+        self.queue = [job for job in self.queue if job not in take]
+        for entry, block in take:
+            self.blocks[entry] = self.device.get(block, block)
+            self.gathered.append(entry)
+        self.pumps.append(([e for e, _ in take], reused, needed, idle))
+        return len(take)
 
     def free(self, *, blocks=(), states=()):
         for entry in blocks:
+            assert entry not in [e for e, _ in self.queue], "freed while queued"
             del self.blocks[entry]
         for entry in states:
             self.states.pop(entry, None)
@@ -160,7 +181,8 @@ class FakeSwap:
 
     def wait(self):
         self.waits += 1
-        return []
+        done, self.gathered = self.gathered, []
+        return [("block", entry) for entry in done]
 
 
 class Engine:
@@ -195,11 +217,16 @@ class Engine:
         request.num_computed_tokens = hit
         return hit
 
-    def step(self, *, finished=(), preempted=(), work=None):
+    def step(self, *, finished=(), preempted=(), work=None, tokens=0, new_blocks=()):
         """One engine step: the metadata, the worker's step around ``work``,
-        the output back to the scheduler."""
+        the output back to the scheduler (``tokens`` scheduled, ``new_blocks``
+        handed to requests)."""
         output = SimpleNamespace(
-            finished_req_ids=set(finished), preempted_req_ids=set(preempted)
+            finished_req_ids=set(finished),
+            preempted_req_ids=set(preempted),
+            total_num_scheduled_tokens=tokens,
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(new_block_ids=[(list(new_blocks),)]),
         )
         meta = self.scheduler.build_connector_meta(output)
         self.worker.bind_connector_metadata(meta)
@@ -499,3 +526,90 @@ def test_the_runner_step_attaches_the_output_to_the_sample():
     )
     assert output.kv_connector_output.kv_connector_worker_meta.unused == [99]
     assert EMPTY_MODEL_RUNNER_OUTPUT.kv_connector_output is None
+
+
+def _preempted_mid_decode(engine, req_id="a"):
+    """A batched request prefilled 9 tokens, computed 17 of 18, then preempted with
+    the saves trickled one block per step: returns it and its save."""
+    engine.swap.per_step = 1
+    prompt = list(range(500, 509))
+    a = FakeRequest(req_id, prompt)
+    engine.admit(a)
+    engine.step(work=lambda: engine.swap.prefill(req_id, prompt), tokens=9)
+    a.all_token_ids += list(range(1, 10))  # the last one sampled, not computed
+    a.num_computed_tokens = 17
+    engine.scheduler.request_preempted(a, a.block_ids)
+    meta, _ = engine.step(preempted=[req_id], tokens=1)
+    (save,) = meta.saves
+    return a, save
+
+
+def test_saves_trickle_and_complete_when_their_last_block_is_copied():
+    engine = Engine(batched=True)
+    a, save = _preempted_mid_decode(engine)
+    assert len(save.blocks) == 5  # 17 tokens of 4-token blocks
+    assert engine.swap.pumps[-1][0] == [save.blocks[0][0]]  # one block a step
+    assert "a" in engine.scheduler._jobs  # not on the host yet
+    for _ in range(3):
+        engine.step(tokens=1)
+        assert "a" in engine.scheduler._jobs
+    engine.step(tokens=1)
+    assert "a" not in engine.scheduler._jobs
+    assert [
+        p.position for p in engine.scheduler._points.values() if p.scope == "a"
+    ] == [17]
+    assert all(engine.swap.blocks[e] == b for e, b in save.blocks)
+
+
+def test_a_block_handed_out_again_is_saved_before_the_forward_writes_it():
+    engine = Engine(batched=True)
+    a, save = _preempted_mid_decode(engine)
+    queued = dict(engine.swap.queue)
+    entry, block = save.blocks[3]
+    assert entry in queued
+
+    def overwrite():  # the step's forward writes the block's new owner's rows
+        engine.swap.device[block] = "rewritten"
+
+    engine.step(tokens=1, new_blocks=[block], work=overwrite)
+    assert engine.swap.blocks[entry] == block  # copied before the forward
+    assert entry in engine.swap.pumps[-1][0]
+    while "a" in engine.scheduler._jobs:
+        engine.step(tokens=1)
+    assert all(engine.swap.blocks[e] == b for e, b in save.blocks)
+
+
+def test_a_resume_completes_its_own_pending_save_before_loading():
+    engine = Engine(batched=True)
+    a, save = _preempted_mid_decode(engine)
+    assert engine.swap.queue  # blocks still to copy
+    a.num_computed_tokens = 0
+    assert engine.admit(a) == 17  # the pending save's point
+    meta, kv = engine.step(
+        tokens=1, work=lambda: engine.swap.prefill("a", list(a.all_token_ids))
+    )
+    assert set(meta.loads["a"][1]) == {(e, j) for j, (e, _) in enumerate(save.blocks)}
+    assert engine.swap.queue == []  # the load's entries were copied first
+    assert ("a", "restored", 17) in kv.kv_connector_worker_meta.loads
+    assert "a" not in engine.scheduler._jobs  # and the save completed in that step
+    assert [
+        p.position for p in engine.scheduler._points.values() if p.scope == "a"
+    ] == [17]
+
+
+def test_a_second_preemption_during_the_first_save_is_not_saved():
+    engine = Engine(batched=True)
+    a, save = _preempted_mid_decode(engine)
+    a.num_computed_tokens = 17
+    engine.scheduler.request_preempted(a, a.block_ids)
+    meta, _ = engine.step(preempted=["a"], tokens=1)
+    assert meta.saves == [] and engine.scheduler.stats["skipped"] == 1
+    while "a" in engine.scheduler._jobs:
+        engine.step(tokens=1)
+    assert [
+        p.position for p in engine.scheduler._points.values() if p.scope == "a"
+    ] == [17]
+
+
+def _scoped(engine, req_id):
+    return [p.position for p in engine.scheduler._points.values() if p.scope == req_id]

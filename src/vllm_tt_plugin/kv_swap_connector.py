@@ -29,9 +29,18 @@ What is saved, and when.
 - When a request finishes, its blocks under those points are saved, with the
   request's own state when the model can resume from it (``finished``). vLLM
   keeps the blocks until the save is done (``request_finished`` delays the free).
-- When the scheduler preempts a running request, its state and blocks are saved
-  before the next forward reuses them (the save runs at the top of the next
-  step). That point serves only that request's resume.
+- When the scheduler preempts a running request, its state is saved at the top
+  of the next step, before the forward. That point serves only that request's
+  resume.
+- Block copies are queued and trickled: the backend's ``pump`` runs, before each
+  forward, every queued copy of a block the step hands to a request (vLLM freed
+  a preempted request's blocks at once, and the forward may write them), every
+  copy a load of the step reads, and the model's per-step share of the rest
+  (all of them on a step without a forward). A save completes, and its points
+  enter the index, when its last block is on the host; a preempted request
+  resumed before that loads its own pending point, whose copies then complete
+  first. A request preempted again while its earlier save is still copying is
+  not saved again.
 - A load is a synchronous hit: the model copies the blocks and the state when it
   prefills the request; it may instead keep its resident state when that already
   covers the point. A load the model refuses (stale or missing) falls back to a
@@ -42,10 +51,13 @@ the host entries of the full blocks it loaded, so a conversation's later saves
 copy only the blocks it has written since.
 
 The model's backend (``model.kv_swap``) provides: ``describe()``,
-``bind(slot_of)``, ``save_request_state(req_id, entry, *, position, token_crc,
-reason)``, ``save_blocks([(entry, block_id)])``, ``free(*, blocks, states)``,
+``bind(slot_of)``, ``reserve(nbytes)`` (host entries allocated up front),
+``save_request_state(req_id, entry, *, position, token_crc,
+reason)``, ``save_blocks([(entry, block_id)])`` (queued), ``pump(*, reused,
+needed, idle)``, ``free(*, blocks, states)``,
 ``forget(req_id)``, ``stage(req_id, *, load=(point, ((entry, index), ...)),
-armed=[entries])``, ``take_reports()`` and ``wait()``.
+armed=[entries])``, ``take_reports()`` and ``wait()`` (the ``(kind, entry)``
+copies completed since the last call).
 """
 
 from __future__ import annotations
@@ -207,6 +219,19 @@ class _Job:
     points: list[dict[str, Any]]
 
 
+def _new_block_ids(scheduler_output: Any) -> list[int]:
+    """Every block id the step hands to a request (new, resumed, or grown)."""
+    ids: list[int] = []
+    for new in getattr(scheduler_output, "scheduled_new_reqs", None) or ():
+        for group in new.block_ids or ():
+            ids.extend(group)
+    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+    for groups in getattr(cached, "new_block_ids", None) or ():
+        for group in groups or ():
+            ids.extend(group)
+    return ids
+
+
 def _key(tokens: Any) -> bytes:
     return hashlib.blake2b(
         np.asarray(tokens, dtype=np.int32).tobytes(), digest_size=16
@@ -273,10 +298,11 @@ class TTHostSwapConnector(KVConnectorBase_V1):
             "saves": 0,
             "evictions": 0,
             "refused": 0,
+            "skipped": 0,
         }
         # worker side
         self._swap: Any = None
-        self._saving: list[TTHostSwapSave] = []
+        self._saving: dict[str, tuple[TTHostSwapSave, set[int]]] = {}
 
     # ------------------------------------------------------ properties vLLM reads
 
@@ -307,6 +333,9 @@ class TTHostSwapConnector(KVConnectorBase_V1):
                 "no host-swap backend (kv_swap) on this launch"
             )
         swap.bind(slot_of)
+        # every host entry allocated and pinned now: a first copy into one costs
+        # its allocation, which a save during decode must not pay
+        swap.reserve(self.capacity)
         self._swap = swap
 
     def get_handshake_metadata(self) -> dict[str, Any] | None:
@@ -333,9 +362,20 @@ class TTHostSwapConnector(KVConnectorBase_V1):
                         reason=save.reason,
                     )
                 swap.save_blocks(list(save.blocks))
-                self._saving.append(save)
+                self._saving[save.req_id] = (save, {e for e, _ in save.blocks})
             if meta.free_blocks or meta.free_states:
                 swap.free(blocks=meta.free_blocks, states=meta.free_states)
+        # the queued block saves: the blocks this step hands out and the
+        # entries its loads read now, a share of the rest (all without a forward)
+        swap.pump(
+            reused=_new_block_ids(scheduler_output),
+            needed=[
+                entry
+                for _, blocks in (meta.loads.values() if meta is not None else ())
+                for entry, _ in blocks
+            ],
+            idle=not getattr(scheduler_output, "total_num_scheduled_tokens", 0),
+        )
         gone = set(scheduler_output.finished_req_ids) | set(
             scheduler_output.preempted_req_ids or ()
         )
@@ -348,19 +388,25 @@ class TTHostSwapConnector(KVConnectorBase_V1):
                 swap.stage(req_id, armed=entries)
 
     def step_output(self) -> KVConnectorOutput | None:
-        """After the step: every save copied to the host, then the reports."""
+        """After the step: the saves whose blocks are all on the host, then the
+        reports. A save's blocks may take several steps (``pump``)."""
         if self._swap is None:
             return None
-        self._swap.wait()
+        done = {entry for kind, entry in self._swap.wait() if kind == "block"}
         reports = self._swap.take_reports()
-        saving, self._saving = self._saving, []
+        complete = []
+        for req_id, (save, outstanding) in list(self._saving.items()):
+            outstanding -= done
+            if not outstanding:
+                complete.append(save)
+                del self._saving[req_id]
         meta = TTHostSwapWorkerMeta(
             points=list(reports.get("points", ())),
             loads=list(reports.get("loads", ())),
             unused=list(reports.get("unused", ())),
-            saved=[save.req_id for save in saving],
+            saved=[save.req_id for save in complete],
         )
-        finished = {save.req_id for save in saving if save.reason == "finished"}
+        finished = {save.req_id for save in complete if save.reason == "finished"}
         if not (meta.points or meta.loads or meta.unused or meta.saved):
             return None
         return KVConnectorOutput(
@@ -442,10 +488,14 @@ class TTHostSwapConnector(KVConnectorBase_V1):
             point = cached[2]
             if point is None or self._points.get(point.entry) is point:
                 return point
+            job = self._jobs.get(request.request_id)
+            if job is not None and job.state_entry == point.entry:
+                return point
+        pending = self._pending_point(request.request_id)
         candidates = sorted(
             (
                 p
-                for p in self._points.values()
+                for p in [*self._points.values(), *([pending] if pending else [])]
                 if num_computed < p.position <= tokens - 1
                 and p.scope in (None, request.request_id)
             ),
@@ -465,6 +515,28 @@ class TTHostSwapConnector(KVConnectorBase_V1):
                     best = point
         self._lookups[request.request_id] = (tokens, num_computed, best)
         return best
+
+    def _pending_point(self, req_id: str) -> _Point | None:
+        """The point of the request's own preemption save while its blocks are
+        still on their way to the host: a resume loads it, and the worker
+        completes those block copies before the load reads them."""
+        job = self._jobs.get(req_id)
+        if job is None or job.reason != "preempted" or job.state_entry is None:
+            return None
+        data = next((p for p in job.points if int(p["entry"]) == job.state_entry), None)
+        count = _blocks_for(job.position, self.block_size)
+        if data is None or count > len(job.entries):
+            return None
+        return _Point(
+            entry=job.state_entry,
+            position=job.position,
+            key=job.key,
+            kind=str(data["kind"]),
+            scope=req_id,
+            blocks=tuple(job.entries[:count]),
+            data=dict(data),
+            stamp=self._tick(),
+        )
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
@@ -535,7 +607,14 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         meta = TTHostSwapMeta(loads=self._new_loads, armed=self._new_armed)
         self._new_loads, self._new_armed = {}, {}
         for req_id, live in list(self._live.items()):
-            if live.finish is None or req_id in self._jobs:
+            if live.finish is None:
+                continue
+            if req_id in self._jobs:
+                if live.finish[0] == "preempted":
+                    # its blocks are free again now, and its earlier save is
+                    # still copying: this one is not taken
+                    live.finish = None
+                    self.stats["skipped"] += 1
                 continue
             save = self._save_job(req_id, live)
             if save is not None:
@@ -588,6 +667,13 @@ class TTHostSwapConnector(KVConnectorBase_V1):
             points=list(live.points),
         )
         live.points = []
+        if reason == "preempted":
+            # its blocks are vLLM's again: the job holds its own references on
+            # the entries it shares; the armed entries are not used any more
+            self._inherit(live, ())
+            for entry in live.armed:
+                self._release_state(entry)
+            live.armed = []
         self._jobs[req_id] = job
         self.stats["saves"] += 1
         return TTHostSwapSave(
@@ -608,20 +694,6 @@ class TTHostSwapConnector(KVConnectorBase_V1):
                 if int(entry) in live.armed:
                     live.armed.remove(int(entry))
             self._release_state(int(entry))
-        for req_id, outcome, _position in meta.loads:
-            live = self._live.get(req_id)
-            point = None if live is None else live.load
-            if point is None:
-                continue
-            point.pins -= 1
-            if live is not None:
-                live.load = None
-                if outcome == "restored":
-                    full = int(point.position) // self.block_size
-                    self._inherit(live, point.blocks[:full])
-            if outcome not in ("restored", "resident"):
-                self.stats["refused"] += 1
-                logger.info("TT host swap: load for %s %s", req_id, outcome)
         for req_id, data in meta.points:
             live = self._live.get(req_id)
             job = self._jobs.get(req_id)
@@ -636,6 +708,20 @@ class TTHostSwapConnector(KVConnectorBase_V1):
                 self._release_state(int(data["entry"]))
         for req_id in meta.saved:
             self._complete(req_id)
+        for req_id, outcome, _position in meta.loads:
+            live = self._live.get(req_id)
+            point = None if live is None else live.load
+            if point is None:
+                continue
+            point.pins -= 1
+            if live is not None:
+                live.load = None
+                if outcome == "restored":
+                    full = int(point.position) // self.block_size
+                    self._inherit(live, point.blocks[:full])
+            if outcome not in ("restored", "resident"):
+                self.stats["refused"] += 1
+                logger.info("TT host swap: load for %s %s", req_id, outcome)
         self._evict()
 
     def _complete(self, req_id: str) -> None:
@@ -704,11 +790,6 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         self._lookups.clear()
         if job.reason == "finished" or request is None:
             self._release_live(req_id)
-        elif live is not None:  # preempted: its blocks are gone
-            self._inherit(live, ())
-            for entry in live.armed:
-                self._release_state(entry)
-            live.armed = []
 
     # ------------------------------------------------------------------ host entries
 
