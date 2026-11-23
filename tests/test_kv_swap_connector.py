@@ -26,6 +26,8 @@ BS = 4
 BLOCK_BYTES = 100
 STATE_BYTES = 10
 
+SWAP_CAPABLE = {"supports_kv_host_swap": True}
+
 
 def config(host_gib=1.0, prefix_caching=False, **extra):
     return SimpleNamespace(
@@ -172,7 +174,9 @@ class Engine:
             config(host_gib), KVConnectorRole.WORKER, None
         )
         self.swap = FakeSwap(batched)
-        self.worker.register_tt_model(SimpleNamespace(kv_swap=self.swap), {}.get)
+        self.worker.register_tt_model(
+            SimpleNamespace(model_capabilities=SWAP_CAPABLE, kv_swap=self.swap), {}.get
+        )
         self.scheduler.set_xfer_handshake_metadata(
             {0: self.worker.get_handshake_metadata()}
         )
@@ -383,8 +387,39 @@ def test_launch_refusals():
     with pytest.raises(TTHostSwapError, match="unknown"):
         TTHostSwapConnector(config(bogus=1), KVConnectorRole.SCHEDULER, None)
     worker = TTHostSwapConnector(config(), KVConnectorRole.WORKER, None)
+    with pytest.raises(TTHostSwapError, match="does not declare"):
+        worker.register_tt_model(SimpleNamespace(kv_swap=FakeSwap(False)), {}.get)
     with pytest.raises(TTHostSwapError, match="host-swap backend"):
-        worker.register_tt_model(SimpleNamespace(), {}.get)
+        worker.register_tt_model(
+            SimpleNamespace(model_capabilities=SWAP_CAPABLE), {}.get
+        )
+
+
+class _Model:
+    pass
+
+
+@pytest.mark.parametrize(
+    "connector,capabilities,error",
+    [
+        ("TTHostSwapConnector", {"supports_kv_host_swap": True}, None),
+        ("TTHostSwapConnector", {}, "does not declare"),
+        ("TTHostSwapConnector", {"supports_kv_host_swap": False}, "does not declare"),
+        (None, {}, None),
+        ("OffloadingConnector", {}, None),
+        (None, {"supports_kv_host_swap": 1}, "as a boolean"),
+    ],
+)
+def test_the_launch_needs_the_host_swap_capability(connector, capabilities, error):
+    from vllm_tt_plugin.config import validate_tt_kv_host_swap
+
+    transfer = None if connector is None else SimpleNamespace(kv_connector=connector)
+    vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+    if error is None:
+        validate_tt_kv_host_swap(vllm_config, capabilities, _Model)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_tt_kv_host_swap(vllm_config, capabilities, _Model)
 
 
 def test_metadata_of_a_dropped_pass_follows_the_step():

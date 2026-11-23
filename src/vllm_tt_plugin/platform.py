@@ -42,6 +42,7 @@ from vllm_tt_plugin.config import (
     tt_requests_cannot_resume,
     uses_tt_lane_coordinator,
     validate_and_store_tt_supports_stage_inputs,
+    validate_tt_kv_host_swap,
     validate_tt_lane_config,
     validate_tt_scheduler_config,
 )
@@ -2596,6 +2597,7 @@ class TTPlatform(Platform):
         resolve_tt_supports_stage_outputs(
             vllm_config, model_capabilities, model_class, is_lane_mode
         )
+        validate_tt_kv_host_swap(vllm_config, model_capabilities, model_class)
         validate_tt_scheduler_config(vllm_config)
         if tt_requests_cannot_resume(vllm_config):
             _install_block_output_reset_abort_patch()

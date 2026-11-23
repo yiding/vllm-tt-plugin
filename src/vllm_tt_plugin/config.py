@@ -366,6 +366,34 @@ def validate_and_store_tt_supports_stage_inputs(
     additional[_SUPPORTS_STAGE_INPUTS_KEY] = supported
 
 
+TT_HOST_SWAP_CONNECTOR = "TTHostSwapConnector"
+
+
+def validate_tt_kv_host_swap(
+    vllm_config: "VllmConfig", model_capabilities: dict | None, model_class: type
+) -> None:
+    """Validate ``supports_kv_host_swap`` against the launch's KV connector.
+
+    Raises:
+        ValueError: the declaration is not a boolean, or the launch names
+            ``TTHostSwapConnector`` for a model that does not declare it.
+    """
+    supported = (model_capabilities or {}).get("supports_kv_host_swap", False)
+    name = f"{model_class.__module__}.{model_class.__name__}"
+    if not isinstance(supported, bool):
+        raise ValueError(
+            f"Model {name} must declare model_capabilities['supports_kv_host_swap'] "
+            f"as a boolean, got {supported!r}"
+        )
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    connector = getattr(transfer, "kv_connector", None)
+    if connector == TT_HOST_SWAP_CONNECTOR and not supported:
+        raise ValueError(
+            f"--kv-transfer-config names {TT_HOST_SWAP_CONNECTOR}, but model {name} "
+            "does not declare model_capabilities['supports_kv_host_swap']"
+        )
+
+
 def get_tt_supports_stage_outputs(vllm_config: "VllmConfig") -> bool:
     """Return whether the runner collects stage outputs after every decode."""
     additional = getattr(vllm_config, "additional_config", None) or {}

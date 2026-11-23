@@ -139,6 +139,12 @@ Sources: [platform.py](../src/vllm_tt_plugin/platform.py),
 [async_decode.py](../src/vllm_tt_plugin/async_decode.py), and
 [DECODE_RELOAD_CONTRACT.md](DECODE_RELOAD_CONTRACT.md).
 
+## KV connector capability
+
+| `model_capabilities` key | Default when absent | Meaning and current validation |
+|---|---|---|
+| `supports_kv_host_swap` | `False` | Declares a host-swap backend for `vllm_tt_plugin.kv_swap_connector.TTHostSwapConnector`: the model instance's `kv_swap` attribute, whose interface the module docstring lists (save a request's recurrent state and its KV blocks to host entries at a token position, load them into the blocks vLLM allocates for a later request with the same leading tokens). The platform rejects a non-boolean value, and rejects a `--kv-transfer-config` naming `TTHostSwapConnector` for a model without the declaration. At runtime the connector raises if the declaration is missing or the instance has no `kv_swap` on that launch; the model may still refuse launch settings its backend does not serve. Lane mode refuses every KV connector. |
+
 ## Device setup capability
 
 | `model_capabilities` key | Default when absent | Meaning and current validation |

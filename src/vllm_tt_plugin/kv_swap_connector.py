@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """TT host-swap KV connector: a preempted or idle conversation comes back from host RAM.
 
-``TTHostSwapConnector`` is a vLLM KV connector (v1) for a TT model that carries
-a host-swap backend (its ``kv_swap`` attribute, interface below). A
+``TTHostSwapConnector`` is a vLLM KV connector (v1) for a TT model that declares
+``model_capabilities["supports_kv_host_swap"]`` and carries a host-swap backend
+(its ``kv_swap`` attribute, interface below). A
 conversation's KV blocks and its fixed-size recurrent state at an exact token
 position (a *point*) are copied to host RAM; a later request whose
 tokens start with a point's tokens has the point loaded into the blocks vLLM
@@ -292,11 +293,18 @@ class TTHostSwapConnector(KVConnectorBase_V1):
     def register_tt_model(self, model: Any, slot_of: Any) -> None:
         """The runner's model, once its KV cache exists; ``slot_of(req_id)`` maps
         a request to its device state slot (None when it has none)."""
+        capabilities = getattr(model, "model_capabilities", None) or {}
+        if capabilities.get("supports_kv_host_swap") is not True:
+            raise TTHostSwapError(
+                f"{type(model).__name__} does not declare "
+                "model_capabilities['supports_kv_host_swap']; "
+                "TTHostSwapConnector cannot serve it"
+            )
         swap = getattr(model, "kv_swap", None)
         if swap is None:
             raise TTHostSwapError(
-                f"{type(model).__name__} has no host-swap backend (kv_swap); "
-                "TTHostSwapConnector cannot serve it"
+                f"{type(model).__name__} declares supports_kv_host_swap but has "
+                "no host-swap backend (kv_swap) on this launch"
             )
         swap.bind(slot_of)
         self._swap = swap
