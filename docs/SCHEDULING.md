@@ -376,6 +376,30 @@ time to first token, lower it to favour inter-token latency, and raise
 The measurements the defaults rest on are in the pull request that introduced
 this policy.
 
+How much prefill work runs between decode steps is the run length times the
+chunk size, and the chunk size is vLLM's own per-request cap,
+`--long-prefill-token-threshold` (vLLM applies it only while more than one
+request is queued or running, so a prompt arriving alone is not split by it).
+The three values can be changed while the server runs. Start it with
+`VLLM_SERVER_DEV_MODE=1`, which exposes vLLM's development endpoint
+`POST /collective_rpc`, and call the worker method `tt_decode_interleave`:
+
+```bash
+curl -s localhost:8000/collective_rpc -H 'Content-Type: application/json' \
+  -d '{"method": "tt_decode_interleave",
+       "kwargs": {"prefill_steps": "1", "decode_steps": "4",
+                  "long_prefill_token_threshold": "8192"}}'
+```
+
+The endpoint forwards strings only; `enabled` takes `true` or `false`. A call
+without keywords reads the settings, and every call returns them. The scheduler
+reads the new values from its next step on, and a refused value changes
+nothing. The method reaches the policies through the engine core process,
+which holds the worker of the `uni` executor TT launches use, so it applies to
+the scheduler and, in lane-DP, to the lane coordinator. It changes the running
+server only; the launch configuration is not rewritten. The development
+endpoint has no authentication, so expose it only where that is acceptable.
+
 In single-process lane-DP, decode interleaving is decided jointly for all
 lanes: `TTLaneCoordinator` holds one policy and `_negotiate_forced_mode`
 inserts a decode step when some lane has a decode that a decode step can

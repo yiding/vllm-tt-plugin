@@ -18,12 +18,14 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import RequestStatus
 
+from vllm_tt_plugin import scheduler as scheduler_module
 from vllm_tt_plugin.config import get_tt_decode_interleave_config
 from vllm_tt_plugin.scheduler import (
     TTDecodeInterleavePolicy,
     TTScheduler,
     TTSchedulingMode,
 )
+from vllm_tt_plugin.worker import TTWorker
 
 
 def _config(**tt_keys):
@@ -384,3 +386,148 @@ def test_forced_mode_bypasses_the_policy(monkeypatch):
 
     for _ in range(5):
         scheduler.schedule()
+
+
+# --- Changing the policy while the engine runs ------------------------------
+
+
+def _runtime_policy(*, enable_chunked_prefill=True, threshold=0, **tt_keys):
+    config = _config(**tt_keys)
+    config.scheduler_config = SimpleNamespace(
+        enable_chunked_prefill=enable_chunked_prefill,
+        long_prefill_token_threshold=threshold,
+    )
+    config.model_config = SimpleNamespace(max_model_len=32768)
+    return TTDecodeInterleavePolicy(config), config.scheduler_config
+
+
+def test_update_changes_the_cadence_from_the_next_step():
+    policy, _ = _runtime_policy(
+        decode_interleave_prefill_steps=2, decode_interleave_decode_steps=1
+    )
+    assert _run_phases(policy, 6) == "PPDPPD"
+
+    policy.update(prefill_steps=1, decode_steps=3)
+
+    assert _run_phases(policy, 8) == "PDDDPDDD"
+
+
+def test_update_moves_the_chunk_cap_vllm_reads_every_step():
+    policy, scheduler_config = _runtime_policy(threshold=2048)
+
+    settings = policy.update(long_prefill_token_threshold=8192)
+
+    assert scheduler_config.long_prefill_token_threshold == 8192
+    assert settings == {
+        "enabled": True,
+        "prefill_steps": 2,
+        "decode_steps": 1,
+        "long_prefill_token_threshold": 8192,
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"decode_steps": 0},
+        {"decode_steps": True},
+        {"enabled": 1},
+        {"long_prefill_token_threshold": -1},
+        {"long_prefill_token_threshold": 32769},
+    ],
+)
+def test_a_refused_update_changes_nothing(changes):
+    policy, scheduler_config = _runtime_policy(threshold=2048)
+    before = policy.settings()
+
+    with pytest.raises(ValueError):
+        policy.update(**{"prefill_steps": 5, "decode_steps": 3, **changes})
+
+    assert policy.settings() == before
+    assert scheduler_config.long_prefill_token_threshold == 2048
+
+
+def test_a_chunk_cap_is_refused_while_chunked_prefill_is_off():
+    policy, scheduler_config = _runtime_policy(enable_chunked_prefill=False)
+
+    with pytest.raises(ValueError, match="chunked prefill"):
+        policy.update(long_prefill_token_threshold=4096)
+    policy.update(long_prefill_token_threshold=0)  # removing a cap is harmless
+
+    assert scheduler_config.long_prefill_token_threshold == 0
+
+
+def test_a_bare_policy_reports_no_chunk_cap_and_refuses_one():
+    policy = _policy()
+
+    assert policy.settings()["long_prefill_token_threshold"] is None
+    with pytest.raises(ValueError, match="scheduler config"):
+        policy.update(long_prefill_token_threshold=4096)
+
+
+def test_update_decode_interleave_reaches_every_live_policy(monkeypatch):
+    monkeypatch.setattr(scheduler_module, "_LIVE_DECODE_INTERLEAVE_POLICIES", set())
+    first, _ = _runtime_policy()
+    second, _ = _runtime_policy()
+    scheduler_module._LIVE_DECODE_INTERLEAVE_POLICIES.update({first, second})
+
+    results = scheduler_module.update_decode_interleave(decode_steps=4)
+
+    assert [result["decode_steps"] for result in results] == [4, 4]
+    with pytest.raises(ValueError):
+        scheduler_module.update_decode_interleave(decode_steps=4, prefill_steps=0)
+    assert first.settings()["prefill_steps"] == second.settings()["prefill_steps"] == 2
+
+
+def test_update_decode_interleave_refuses_a_process_without_a_scheduler(monkeypatch):
+    monkeypatch.setattr(scheduler_module, "_LIVE_DECODE_INTERLEAVE_POLICIES", set())
+
+    with pytest.raises(RuntimeError, match="no TT scheduler"):
+        scheduler_module.update_decode_interleave()
+
+
+def test_the_worker_parses_the_rpc_strings(monkeypatch):
+    monkeypatch.setattr(scheduler_module, "_LIVE_DECODE_INTERLEAVE_POLICIES", set())
+    policy, scheduler_config = _runtime_policy()
+    scheduler_module._LIVE_DECODE_INTERLEAVE_POLICIES.add(policy)
+    worker = TTWorker.__new__(TTWorker)
+
+    result = worker.tt_decode_interleave(
+        enabled="false",
+        prefill_steps="1",
+        decode_steps=" 8 ",
+        long_prefill_token_threshold="16384",
+    )
+
+    assert result == {
+        "policies": [
+            {
+                "enabled": False,
+                "prefill_steps": 1,
+                "decode_steps": 8,
+                "long_prefill_token_threshold": 16384,
+            }
+        ]
+    }
+    assert scheduler_config.long_prefill_token_threshold == 16384
+    assert worker.tt_decode_interleave() == result  # no keyword: read only
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"prefill_step": "1"}, "unknown"),
+        ({"enabled": "yes"}, "true or false"),
+        ({"decode_steps": "two"}, "integer"),
+    ],
+)
+def test_the_worker_refuses_what_it_cannot_parse(monkeypatch, changes, match):
+    monkeypatch.setattr(scheduler_module, "_LIVE_DECODE_INTERLEAVE_POLICIES", set())
+    policy, _ = _runtime_policy()
+    scheduler_module._LIVE_DECODE_INTERLEAVE_POLICIES.add(policy)
+    before = policy.settings()
+
+    with pytest.raises(ValueError, match=match):
+        TTWorker.__new__(TTWorker).tt_decode_interleave(**changes)
+
+    assert policy.settings() == before

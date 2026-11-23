@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
 import sys
+import weakref
 from enum import Enum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -190,6 +191,112 @@ class TTDecodeInterleavePolicy:
         ) = get_tt_decode_interleave_config(vllm_config)
         self._prefill_run = 0
         self._decode_run = 0
+        # ``update`` also moves the base scheduler's per-request chunk cap,
+        # which vLLM reads from this config object on every step.
+        # (absent from a bare policy: the counts are then all it holds).
+        self._scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        self._max_model_len = getattr(model_config, "max_model_len", None)
+        _LIVE_DECODE_INTERLEAVE_POLICIES.add(self)
+
+    def settings(self) -> dict[str, int | bool | None]:
+        """The live values: the policy's three and the chunk cap it works with
+        (``None`` for a policy built without a scheduler config)."""
+        config = self._scheduler_config
+        return {
+            "enabled": self._enabled,
+            "prefill_steps": self._prefill_steps,
+            "decode_steps": self._decode_steps,
+            "long_prefill_token_threshold": (
+                None if config is None else int(config.long_prefill_token_threshold)
+            ),
+        }
+
+    def update(
+        self,
+        *,
+        enabled: bool | None = None,
+        prefill_steps: int | None = None,
+        decode_steps: int | None = None,
+        long_prefill_token_threshold: int | None = None,
+    ) -> dict[str, int | bool | None]:
+        """Change the policy while the engine runs; ``None`` keeps a value.
+
+        Every value is validated before any is applied, so a refused update
+        changes nothing. The counters are kept: a run already under way is
+        measured against the new bounds from the next step on.
+
+        ``long_prefill_token_threshold`` is vLLM's own per-request chunk cap
+        (``SchedulerConfig.long_prefill_token_threshold``), which the base
+        scheduler reads on every step. With the step counts it sets how much
+        prefill work runs between decode steps: a run of ``prefill_steps``
+        chunks of at most that many tokens each. It only splits a prompt while
+        chunked prefill is enabled and other requests are queued or running;
+        ``0`` removes the cap.
+        """
+        self.validate_update(
+            enabled=enabled,
+            prefill_steps=prefill_steps,
+            decode_steps=decode_steps,
+            long_prefill_token_threshold=long_prefill_token_threshold,
+        )
+        if enabled is not None:
+            self._enabled = enabled
+        if prefill_steps is not None:
+            self._prefill_steps = prefill_steps
+        if decode_steps is not None:
+            self._decode_steps = decode_steps
+        if long_prefill_token_threshold is not None:
+            self._scheduler_config.long_prefill_token_threshold = (
+                long_prefill_token_threshold
+            )
+        logger.info("TT decode interleave updated: %s", self.settings())
+        return self.settings()
+
+    def validate_update(
+        self,
+        *,
+        enabled: bool | None = None,
+        prefill_steps: int | None = None,
+        decode_steps: int | None = None,
+        long_prefill_token_threshold: int | None = None,
+    ) -> None:
+        """Raise ``ValueError`` for an update ``update`` would refuse."""
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {enabled!r}")
+        for name, value in (
+            ("prefill_steps", prefill_steps),
+            ("decode_steps", decode_steps),
+        ):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+        threshold = long_prefill_token_threshold
+        if threshold is not None:
+            if self._scheduler_config is None or self._max_model_len is None:
+                raise ValueError(
+                    "this policy has no scheduler config to carry "
+                    "long_prefill_token_threshold"
+                )
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, int)
+                or not 0 <= threshold <= self._max_model_len
+            ):
+                raise ValueError(
+                    "long_prefill_token_threshold must be an integer in "
+                    f"[0, max_model_len={self._max_model_len}], got {threshold!r}"
+                )
+            if threshold and not self._scheduler_config.enable_chunked_prefill:
+                # The base scheduler applies the cap before it consults
+                # enable_chunked_prefill, which is why the platform zeroes it
+                # when it turns chunked prefill off; a cap here would split a
+                # prompt the model cannot resume.
+                raise ValueError(
+                    "long_prefill_token_threshold needs chunked prefill, which "
+                    "is off for this launch"
+                )
 
     def wants_decode_step(
         self, *, has_pending_prefill: bool, has_running_decode: bool
@@ -239,6 +346,33 @@ class TTDecodeInterleavePolicy:
         else:
             self._prefill_run += 1
             self._decode_run = 0
+
+
+_LIVE_DECODE_INTERLEAVE_POLICIES: "weakref.WeakSet[TTDecodeInterleavePolicy]" = (
+    weakref.WeakSet()
+)
+
+
+def update_decode_interleave(**changes: Any) -> list[dict[str, int | bool | None]]:
+    """Apply ``TTDecodeInterleavePolicy.update`` to every policy in this process.
+
+    The scheduler, and the lane coordinator in single-process lane-DP, live in
+    the engine core process, as does the worker of the ``uni`` executor that
+    TT launches run with; ``TTWorker.tt_decode_interleave`` reaches them here.
+    Without ``changes`` this only reads the settings. Raises when the process
+    holds no policy, so a call that cannot take effect is not reported as
+    applied. Every policy is validated first, so a refused update changes none.
+    """
+    policies = list(_LIVE_DECODE_INTERLEAVE_POLICIES)
+    if not policies:
+        raise RuntimeError(
+            "no TT scheduler runs in this process: the decode interleave can "
+            "only be changed in the engine core process that schedules"
+        )
+    if changes:
+        for policy in policies:
+            policy.validate_update(**changes)
+    return [policy.update(**changes) for policy in policies]
 
 
 def _effective_prefill_step_limit(scheduler_config) -> tuple[int, str]:

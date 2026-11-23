@@ -226,6 +226,13 @@ def _available_kv_cache_memory_bytes_for_num_blocks(
     return page_size * num_blocks * group_size
 
 
+# What ``TTWorker.tt_decode_interleave`` accepts: the keywords of
+# ``TTDecodeInterleavePolicy.update``.
+_DECODE_INTERLEAVE_RUNTIME_KEYS = frozenset(
+    {"enabled", "prefill_steps", "decode_steps", "long_prefill_token_threshold"}
+)
+
+
 class TTWorker(WorkerBase):
     # Built by _create_model_runner; a subclass swaps the runner without
     # copying the device and KV-pool steps of init_device.
@@ -573,6 +580,43 @@ class TTWorker(WorkerBase):
         """
         assert self.is_driver_worker, "There should only be one Worker for TT"
         return self.model_runner.sample_tokens(grammar_output)
+
+    def tt_decode_interleave(self, **changes: str) -> dict[str, Any]:
+        """Read, or change while the engine runs, the decode interleave.
+
+        Reached through vLLM's development endpoint (``VLLM_SERVER_DEV_MODE=1``):
+        ``POST /collective_rpc`` with ``{"method": "tt_decode_interleave",
+        "kwargs": {...}}``. That endpoint forwards only strings, so every value
+        arrives as text: ``enabled`` takes ``true`` / ``false`` (or ``1`` /
+        ``0``); ``prefill_steps``, ``decode_steps`` and
+        ``long_prefill_token_threshold`` take integers. No keyword only reads.
+        Returns the settings of every decode-interleave policy in the engine
+        core process. An unknown keyword or a refused value raises and changes
+        nothing. See ``docs/SCHEDULING.md``, "Decode interleave".
+        """
+        from vllm_tt_plugin.scheduler import update_decode_interleave
+
+        unknown = sorted(set(changes) - _DECODE_INTERLEAVE_RUNTIME_KEYS)
+        if unknown:
+            raise ValueError(
+                f"unknown decode interleave setting(s) {unknown}; known: "
+                f"{sorted(_DECODE_INTERLEAVE_RUNTIME_KEYS)}"
+            )
+        parsed: dict[str, Any] = {}
+        for key, text in changes.items():
+            value = str(text).strip().lower()
+            if key == "enabled":
+                if value not in ("true", "false", "1", "0"):
+                    raise ValueError(f"enabled must be true or false, got {text!r}")
+                parsed[key] = value in ("true", "1")
+            else:
+                try:
+                    parsed[key] = int(value)
+                except ValueError:
+                    raise ValueError(
+                        f"{key} must be an integer, got {text!r}"
+                    ) from None
+        return {"policies": update_decode_interleave(**parsed)}
 
     def check_health(self) -> None:
         # Worker will always be healthy as long as it's running.
