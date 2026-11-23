@@ -1388,13 +1388,26 @@ class TTScheduler(AsyncScheduler):
         self.running = cast(list[Request], partial_prefills)
         self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
         self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
+        self._hidden_decodes = len(pure_decodes)
         try:
             result = super().schedule()
         finally:
+            self._hidden_decodes = 0
             self.running.extend(pure_decodes)
             self.max_num_running_reqs = saved_max
             self.max_num_active_reqs = saved_active
         return result
+
+    def get_request_counts(self) -> tuple[int, int]:
+        """vLLM's counts, with the running decodes a prefill step hides.
+
+        The base scheduler lifts ``long_prefill_token_threshold`` when it
+        counts a single request, since a lone prompt starves nobody. A decode
+        the prefill step hid from ``running`` is still waiting on this prompt,
+        so it counts: the prompt is chunked while other requests decode.
+        """
+        num_running, num_waiting = super().get_request_counts()
+        return num_running + getattr(self, "_hidden_decodes", 0), num_waiting
 
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.

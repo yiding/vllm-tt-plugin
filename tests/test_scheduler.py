@@ -265,3 +265,23 @@ def test_decode_only_hides_continuations_and_restores_them(monkeypatch):
 
     assert seen["running"] == [decode]
     assert scheduler.running == [decode, continuation]
+
+
+@pytest.mark.parametrize("decoding", [True, False])
+def test_long_prefill_threshold_counts_the_decodes_a_prefill_step_hides(decoding):
+    # vLLM lifts the threshold for a lone request. The prefill step hides the
+    # running decodes from the base pass, which must not make a newcomer look
+    # alone: it is chunked while another request decodes, whole otherwise.
+    scheduler = _real_scheduler(output_width=1, max_num_seqs=2)
+    scheduler.scheduler_config.enable_chunked_prefill = True
+    scheduler.scheduler_config.long_prefill_token_threshold = 32
+    if decoding:
+        scheduler.add_request(_request(4, request_id="A"))
+        prefill = scheduler.schedule()
+        scheduler.update_from_output(prefill, _runner_output(prefill, [7]))
+    scheduler.add_request(_request(4, request_id="B", prompt_length=100))
+
+    step = scheduler.schedule()
+
+    assert step.num_scheduled_tokens == {"B": 32 if decoding else 100}
+    assert scheduler.get_request_counts() == (2 if decoding else 1, 0)

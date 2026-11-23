@@ -380,6 +380,9 @@ How much prefill work runs between decode steps is the run length times the
 chunk size, and the chunk size is vLLM's own per-request cap,
 `--long-prefill-token-threshold` (vLLM applies it only while more than one
 request is queued or running, so a prompt arriving alone is not split by it).
+A prefill step hides the running decodes from vLLM's pass, so
+`TTScheduler.get_request_counts` adds them back while it runs: a newcomer next
+to a decoding request is still chunked.
 The three values can be changed while the server runs. Start it with
 `VLLM_SERVER_DEV_MODE=1`, which exposes vLLM's development endpoint
 `POST /collective_rpc`, and call the worker method `tt_decode_interleave`:
