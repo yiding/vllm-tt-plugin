@@ -294,6 +294,8 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         self._live: dict[str, _Live] = {}
         self._jobs: dict[str, _Job] = {}
         self._lookups: dict[str, tuple[int, int, _Point | None]] = {}
+        # (finished request, state entry) -> the key of that point's tokens
+        self._finishing_keys: dict[tuple[str, int], bytes] = {}
         self._new_loads: dict[
             str, tuple[dict[str, Any], tuple[tuple[int, int], ...]]
         ] = {}
@@ -503,7 +505,11 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         candidates = sorted(
             (
                 p
-                for p in [*self._points.values(), *([pending] if pending else [])]
+                for p in [
+                    *self._points.values(),
+                    *([pending] if pending else []),
+                    *self._finishing_points(),
+                ]
                 if num_computed < p.position <= tokens - 1
                 and p.scope in (None, request.request_id)
             ),
@@ -545,6 +551,43 @@ class TTHostSwapConnector(KVConnectorBase_V1):
             data=dict(data),
             stamp=self._tick(),
         )
+
+    def _finishing_points(self) -> list[_Point]:
+        """The points of finished requests whose saves are still copying: a
+        conversation's next turn may arrive before its last turn's blocks are
+        all on the host (they trickle a block a step). A load of such a point
+        reads entries still queued or in flight; the worker completes those
+        copies before the load, as for a resume's own pending save. The point
+        enters the index when its save completes (``_complete``)."""
+        points = []
+        for req_id, job in self._jobs.items():
+            live = self._live.get(req_id)
+            if job.reason != "finished" or live is None:
+                continue
+            for data in job.points:
+                position = int(data["position"])
+                count = _blocks_for(position, self.block_size)
+                if count > len(job.entries) or position > live.request.num_tokens:
+                    continue
+                cached = (req_id, int(data["entry"]))
+                key = self._finishing_keys.get(cached)
+                if key is None:
+                    key = self._finishing_keys[cached] = _key(
+                        live.request.all_token_ids[:position]
+                    )
+                points.append(
+                    _Point(
+                        entry=int(data["entry"]),
+                        position=position,
+                        key=key,
+                        kind=str(data["kind"]),
+                        scope=data.get("scope"),
+                        blocks=tuple(job.entries[:count]),
+                        data=dict(data),
+                        stamp=self._tick(),
+                    )
+                )
+        return points
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
@@ -737,6 +780,8 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         job = self._jobs.pop(req_id, None)
         if job is None:
             return
+        for data in job.points:
+            self._finishing_keys.pop((req_id, int(data["entry"])), None)
         live = self._live.get(req_id)
         request = None if live is None else live.request
         tokens = (

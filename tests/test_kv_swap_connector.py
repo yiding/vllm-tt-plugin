@@ -634,3 +634,43 @@ def test_a_speculative_step_trimmed_at_the_end_saves_before_the_last_token():
     ]
     assert sorted(p.position for p in engine.scheduler._points.values()) == [9, 12]
     assert engine.admit(FakeRequest("a2", a.all_token_ids + [50, 51])) == 12
+
+
+def test_a_next_turn_loads_its_last_turn_while_that_save_still_copies():
+    """At B>1 a conversation's next turn can be scheduled before its finished
+    turn's blocks are all on the host (they trickle a block a step). It loads
+    that turn's prompt-end point anyway: the worker copies the entries the load
+    reads first. Without it the turn fell back to an older point (or none) and
+    prefilled the last turn again."""
+    engine = Engine(batched=True)
+    engine.swap.per_step = 1
+    turn1 = list(range(700, 717))  # 17 tokens: points at 16 and 17
+    a = FakeRequest("a1", turn1)
+    engine.admit(a)
+    engine.step(work=lambda: engine.swap.prefill("a1", turn1))
+    a.all_token_ids += [1, 2, 3]
+    a.num_computed_tokens = len(a.all_token_ids) - 1
+    delay, _ = engine.scheduler.request_finished(a, a.block_ids)
+    meta, _ = engine.step(finished=["a1"], tokens=1)
+    assert delay is True
+    (save,) = meta.saves
+    assert "a1" in engine.scheduler._jobs and engine.swap.queue  # still copying
+    assert engine.scheduler._points == {}  # nothing indexed yet
+    turn2 = a.all_token_ids + [60, 61, 62]
+    b = FakeRequest("a2", turn2)
+    assert engine.admit(b) == 17  # the finishing turn's extends point
+    meta, kv = engine.step(
+        tokens=1, work=lambda: engine.swap.prefill("a2", list(turn2))
+    )
+    loaded = {e for e, _ in meta.loads["a2"][1]}
+    assert loaded == {e for e, _ in save.blocks[:5]}
+    assert not loaded & {e for e, _ in engine.swap.queue}  # copied before the load
+    assert ("a2", "restored", 17) in kv.kv_connector_worker_meta.loads
+    while "a1" in engine.scheduler._jobs:
+        engine.step(tokens=1)
+    assert sorted(p.position for p in engine.scheduler._points.values()) == [16, 17]
+    assert engine.scheduler._finishing_keys == {}
+    # another conversation's tokens never match it
+    assert engine.scheduler.get_num_new_matched_tokens(
+        FakeRequest("x", list(range(900, 930))), 0
+    ) == (0, False)
