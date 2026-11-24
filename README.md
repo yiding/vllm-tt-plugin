@@ -474,6 +474,48 @@ positive `--max-model-len` for serving, sized around
 `max_tokens_all_users / max_num_seqs`, and treat auto-fit as a convenience for
 one-off runs.
 
+### Host-RAM swap (`TTHostSwapConnector`)
+
+A model that declares `supports_kv_host_swap` (see
+[docs/MODEL_CAPABILITIES.md](docs/MODEL_CAPABILITIES.md)) can keep idle and
+preempted conversations in host RAM through the plugin's KV connector. vLLM's
+own preemption only recomputes a request; with the connector the request
+resumes from its saved position instead. A later turn of a conversation also
+loads the state the earlier turn left on the host, instead of prefilling it
+again.
+
+```bash
+--kv-transfer-config '{"kv_connector": "TTHostSwapConnector",
+  "kv_connector_module_path": "vllm_tt_plugin.kv_swap_connector",
+  "kv_role": "kv_both", "kv_connector_extra_config": {"host_gib": 32}}'
+```
+
+- `host_gib` (default 32, the only option) is the host RAM the connector
+  indexes. The model's backend may reserve and pin it at start-up. Least
+  recently used points are evicted when it is full.
+- What is saved: the model's prompt-end points (its recurrent state and the
+  KV blocks under it), the blocks of a finished request, and the exact state of
+  a preempted request. Saves are queued and copied a block per step, so a
+  decoding neighbour does not stall. A request can load a point whose copies are
+  still running (a resume after a preemption, or a conversation's next turn that
+  arrives right after the last one ended). The copies it reads are completed
+  before the load.
+- Lookups match on the request's leading token ids (a hash at each point's
+  position). A point saved at a preemption serves only that request's resume.
+  Prompt-end points serve any request with the same leading tokens.
+- Refused: prefix caching (`--no-enable-prefix-caching` is required; the
+  model's own reuse and the connector take its place), async scheduling, lane-DP,
+  and any other connector class on TT. Requests with images run, but they
+  never load a point.
+- The connector does not change vLLM's admission rules. A waiting request is
+  admitted only when its blocks fit, including the blocks of a host hit. A full
+  device pool therefore serialises long conversations instead of swapping them
+  out, except when a running request needs a new block: vLLM then preempts the
+  newest running request, and the connector saves it.
+
+The module docstring of `src/vllm_tt_plugin/kv_swap_connector.py` has the
+backend interface and the save/load protocol.
+
 ## Runtime Architecture
 
 `TTPlatform.check_and_update_config()` is the main handoff from vLLM into the TT
