@@ -613,3 +613,24 @@ def test_a_second_preemption_during_the_first_save_is_not_saved():
 
 def _scoped(engine, req_id):
     return [p.position for p in engine.scheduler._points.values() if p.scope == req_id]
+
+
+def test_a_speculative_step_trimmed_at_the_end_saves_before_the_last_token():
+    """vLLM trims a speculative step's tokens at max_tokens or a stop token
+    without lowering num_computed_tokens: the save is at all but the last token,
+    where the model settles its pass, and that point serves the next turn."""
+    engine = Engine()
+    turn1 = list(range(100, 110))
+    a = FakeRequest("a1", turn1)
+    engine.admit(a)
+    engine.step(work=lambda: engine.swap.prefill("a1", turn1))
+    a.all_token_ids += [7, 8, 9]  # 7 from the prefill, a pass of 4 rows cut to 8, 9
+    a.num_computed_tokens = len(turn1) + 4
+    delay, _ = engine.scheduler.request_finished(a, a.block_ids)
+    meta, _ = engine.step(finished=["a1"])
+    assert delay is True
+    assert [(s.position, s.token_crc) for s in meta.saves] == [
+        (12, token_crc(a.all_token_ids[:12]))
+    ]
+    assert sorted(p.position for p in engine.scheduler._points.values()) == [9, 12]
+    assert engine.admit(FakeRequest("a2", a.all_token_ids + [50, 51])) == 12

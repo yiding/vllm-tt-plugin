@@ -232,6 +232,14 @@ def _new_block_ids(scheduler_output: Any) -> list[int]:
     return ids
 
 
+def _saved_position(request: Any) -> int:
+    """The position a request's state is saved at: its computed tokens, at most
+    all but its last token. With speculative decoding vLLM trims the tokens of
+    a step that stopped mid-way (a stop token, ``max_tokens``) without lowering
+    ``num_computed_tokens``; the model settles its pass at this position."""
+    return min(int(request.num_computed_tokens), int(request.num_tokens) - 1)
+
+
 def _key(tokens: Any) -> bytes:
     return hashlib.blake2b(
         np.asarray(tokens, dtype=np.int32).tobytes(), digest_size=16
@@ -583,7 +591,7 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         live = self._live.get(request.request_id)
         if live is None or not self._ready:
             return
-        position = int(request.num_computed_tokens)
+        position = _saved_position(request)
         if position >= 2:
             live.finish = ("preempted", tuple(int(b) for b in block_ids), position)
 
@@ -594,7 +602,7 @@ class TTHostSwapConnector(KVConnectorBase_V1):
         self._lookups.pop(request.request_id, None)
         if live is None or not self._ready:
             return False, None
-        position = int(request.num_computed_tokens)
+        position = _saved_position(request)
         if position < 2 or not (live.points or live.armed or not self._batched):
             self._release_live(request.request_id)
             return False, None
