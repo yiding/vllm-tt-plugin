@@ -22,6 +22,7 @@ from vllm_tt_plugin.config import (
     get_tt_decode_interleave_config,
     get_tt_output_tokens_per_step,
     get_tt_prefill_chunk_alignment,
+    get_tt_prefill_reads_whole_sequence,
     get_tt_spec_plan,
     get_tt_supports_stage_outputs,
     is_tt_adaptive_block_output_model,
@@ -677,6 +678,13 @@ class TTScheduler(AsyncScheduler):
                 "TT scheduler: partial prefill chunks end on %d-token boundaries",
                 self._prefill_chunk_alignment,
             )
+        # A model that prefills each chunk inside a plan of its whole prompt
+        # keeps one prompt under way: a second prompt's chunk scheduled while
+        # the first is partial would replace that plan, and the first would
+        # start over from 0 in one step. See _schedule_prefill_only.
+        self._one_prefill_per_step = get_tt_prefill_reads_whole_sequence(
+            self.vllm_config
+        )
         self._output_tokens_per_step = get_tt_output_tokens_per_step(self.vllm_config)
         self._is_block_output_model = is_tt_block_output_model(self.vllm_config)
         self._requests_cannot_resume = tt_requests_cannot_resume(self.vllm_config)
@@ -1395,20 +1403,51 @@ class TTScheduler(AsyncScheduler):
         waiting loop respects the true capacity: the loop admits against
         ``max_num_active_reqs``, and the end-of-step check asserts
         ``max_num_running_reqs``.
+
+        For a model declaring ``prefill_reads_whole_sequence`` a step carries at
+        most one prefilling request. While a prompt is partial, only its next
+        chunk is scheduled: the other partial prefills and both waiting queues
+        are hidden as well. With no partial prompt, the waiting loop admits at
+        most one request.
         """
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        held_partials: list[Request] = []
+        one_prefill = getattr(self, "_one_prefill_per_step", False)
+        hide_waiting = one_prefill and bool(partial_prefills)
+        if hide_waiting:
+            partial_prefills, held_partials = partial_prefills[:1], partial_prefills[1:]
 
         saved_max = self.max_num_running_reqs
         saved_active = self.max_num_active_reqs
+        saved_waiting = self.waiting
+        saved_kv_holding = self.kv_holding_waiting
         self.running = cast(list[Request], partial_prefills)
         self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
         self.max_num_active_reqs = max(0, saved_active - len(pure_decodes))
+        if one_prefill and not partial_prefills:
+            # The waiting loop stops admitting once its running count, which
+            # includes paused streaming sessions, reaches this cap.
+            self.max_num_active_reqs = min(
+                self.max_num_active_reqs, self.num_waiting_for_streaming_input + 1
+            )
+        if hide_waiting:
+            self.waiting = create_request_queue(self.policy)
+            self.kv_holding_waiting = create_request_queue(self.policy)
         self._hidden_decodes = len(pure_decodes)
         try:
             result = super().schedule()
         finally:
             self._hidden_decodes = 0
+            if hide_waiting:
+                # Requests the step preempted went to the hidden queues.
+                if self.waiting:
+                    saved_waiting.prepend_requests(self.waiting)
+                if self.kv_holding_waiting:
+                    saved_kv_holding.prepend_requests(self.kv_holding_waiting)
+                self.waiting = saved_waiting
+                self.kv_holding_waiting = saved_kv_holding
+            self.running.extend(held_partials)
             self.running.extend(pure_decodes)
             self.max_num_running_reqs = saved_max
             self.max_num_active_reqs = saved_active

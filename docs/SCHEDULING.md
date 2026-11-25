@@ -224,6 +224,17 @@ Two things follow for the TT execution path:
   clone so the request's RNG does not drift, and report `[]` in the
   `ModelRunnerOutput` instead of a sampled token.
 
+A model that declares `prefill_reads_whole_sequence` places each chunk inside a
+plan of its whole prompt, and keeps one prompt under way. A chunk of a second
+prompt in the same step, or while the first is partial, would replace that
+plan, and the first prompt would then compute everything up to its next chunk
+in one step. For such a model `TTScheduler._schedule_prefill_only` gives a step
+at most one prefilling request: while a prompt is partial it schedules only
+that prompt's next chunk (other partial prompts and both waiting queues stay
+hidden for the step), and with no partial prompt it admits at most one waiting
+request. Decode steps still interleave with the chunks as below, and the next
+prompt starts once the one under way has finished its prefill.
+
 #### Multimodal requests of a model with MambaSpec layers
 
 A model that keeps recurrent state in `MambaSpec` blocks (the Qwen3.8
