@@ -95,8 +95,10 @@ from vllm_tt_plugin.spec_chain import (
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     ACCEPT_MODE_LOGITS,
+    CAPABILITY_SPEC_ARGMAX_LOGPROBS,
     PLACEHOLDER_TOKEN_ID,
     SPEC_REQUIREMENT_DEVICE_PROPOSE,
+    ColumnLogprobs,
     DraftOutput,
     accept_greedy_drafts,
 )
@@ -1726,10 +1728,29 @@ class TTModelRunner:
             for req_id in row_req_ids
         ):
             return ACCEPT_MODE_ARGMAX_IDS
+        # A model that answers logprobs with its ids
+        # (CAPABILITY_SPEC_ARGMAX_LOGPROBS) keeps a step whose rows are all
+        # greedy, and need the logits only for their logprobs, on the id walk.
+        # Not under device sampling: a random row stays on the logits walk,
+        # whose draws are the host's.
+        if self._spec_argmax_logprobs() and all(
+            self._request_is_argmax_certifiable(req_id, logprobs_answered=True)
+            for req_id in row_req_ids
+        ):
+            return ACCEPT_MODE_ARGMAX_IDS
         return ACCEPT_MODE_LOGITS
 
+    def _spec_argmax_logprobs(self) -> bool:
+        """Whether the model answers an ``argmax_ids`` verify's logprobs."""
+        capabilities = getattr(getattr(self, "model", None), "model_capabilities", None)
+        return bool((capabilities or {}).get(CAPABILITY_SPEC_ARGMAX_LOGPROBS, False))
+
     def _request_is_argmax_certifiable(
-        self, req_id: str, device_sampled: bool = False
+        self,
+        req_id: str,
+        device_sampled: bool = False,
+        *,
+        logprobs_answered: bool = False,
     ) -> bool:
         """False when this request's sampling cannot be certified by id equality.
 
@@ -1785,7 +1806,7 @@ class TTModelRunner:
         if params is None:
             return True
         return not (
-            params.logprobs is not None
+            (params.logprobs is not None and not logprobs_answered)
             or params.structured_outputs is not None
             or bool(params.allowed_token_ids)
             or bool(params.bad_words_token_ids)
@@ -3689,7 +3710,15 @@ class TTModelRunner:
         three at the readback boundary, which is why the walk and the commit
         are separate methods rather than one.
         """
-        walk = self.walk_spec_acceptance(fwd.model_input, fwd.tt_out)
+        walk = self.walk_spec_acceptance(
+            fwd.model_input,
+            fwd.tt_out,
+            getattr(
+                getattr(getattr(fwd, "decode_submission", None), "verify_output", None),
+                "logprobs",
+                None,
+            ),
+        )
         prefixes = self.spec_committed_prefixes(
             fwd.model_input, walk.committed, walk.counts
         )
@@ -3702,7 +3731,12 @@ class TTModelRunner:
             self.spec_committed_logprobs(walk.logprobs, prefixes),
         )
 
-    def walk_spec_acceptance(self, model_input: TTModelInput, tt_out: Any) -> SpecWalk:
+    def walk_spec_acceptance(
+        self,
+        model_input: TTModelInput,
+        tt_out: Any,
+        column_logprobs: ColumnLogprobs | None = None,
+    ) -> SpecWalk:
         """Acceptance over one verify's return. Touches no runner state.
 
         Separate from the commit because the asynchronous path runs this on
@@ -3744,11 +3778,12 @@ class TTModelRunner:
                 "a verify in argmax_ids mode must return a token id tensor, got "
                 f"{type(argmax_ids).__name__}"
             )
-        if model_input.max_num_logprobs[0] is not None:
+        if model_input.max_num_logprobs[0] is not None and column_logprobs is None:
             raise RuntimeError(
                 "an argmax_ids verify carries a row that asked for logprobs, "
                 "which ids cannot answer; _spec_mode_for_step asks for logits "
-                "for such a row"
+                "for such a row unless the model answers them with the ids "
+                "(spec_argmax_logprobs)"
             )
         # The draft block is built at the full width K even on a narrow step,
         # where the model was handed one column because no row carried a draft.
@@ -3760,12 +3795,63 @@ class TTModelRunner:
         # ran on: its per-row state is indexed by row, and a device graph has
         # one shape. A padding row carries no draft, so the walk commits its
         # column 0 and counts 1, and only the live rows reach a request.
-        return SpecWalk(
-            *accept_greedy_drafts(
-                argmax_ids,
-                model_input.draft_token_ids[:, :verified_drafts],
-                model_input.num_valid_drafts,
+        committed, counts = accept_greedy_drafts(
+            argmax_ids,
+            model_input.draft_token_ids[:, :verified_drafts],
+            model_input.num_valid_drafts,
+        )
+        logprobs = None
+        if model_input.max_num_logprobs[0] is not None:
+            logprobs = self._committed_column_logprobs(
+                model_input, column_logprobs, committed, counts
             )
+        return SpecWalk(committed, counts, logprobs)
+
+    @staticmethod
+    def _committed_column_logprobs(
+        model_input: TTModelInput,
+        column_logprobs: ColumnLogprobs,
+        committed: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> LogprobsTensors:
+        """The model's per-column logprobs at the walk's committed columns.
+
+        The same rows, in the same order, as ``committed_logprobs`` reads off a
+        ``logits`` walk: the live rows' columns inside their counts, row-major.
+        Each column's entry was computed for that column's argmax id, which a
+        greedy walk commits there; a mismatch would publish another token's
+        logprob, so it is refused.
+        """
+        live = live_row_index(model_input)
+        rows, width = (int(size) for size in committed.shape)
+        token_ids, values, ranks = column_logprobs
+        if tuple(token_ids.shape[:2]) != (rows, width) or tuple(ranks.shape) != (
+            rows,
+            width,
+        ):
+            raise ValueError(
+                f"VerifyOutput.logprobs must be [B, 1+K, ...] = [{rows}, "
+                f"{width}, ...], got {tuple(token_ids.shape)} / "
+                f"{tuple(ranks.shape)}"
+            )
+        live_counts = counts[live].to(torch.int64)
+        within = torch.arange(width).unsqueeze(0) < live_counts.unsqueeze(1)
+        picked_ids = token_ids[live][within]
+        if not torch.equal(
+            picked_ids[:, 0].to(torch.int64),
+            committed[live][within].to(torch.int64),
+        ):
+            raise RuntimeError(
+                "the model's column logprobs are not for the committed ids: "
+                f"{picked_ids[:, 0].tolist()} vs "
+                f"{committed[live][within].tolist()}"
+            )
+        starts = [0, *live_counts.cumsum(0).tolist()]
+        return LogprobsTensors(
+            picked_ids,
+            values[live][within],
+            ranks[live][within],
+            cu_num_generated_tokens=starts,
         )
 
     def _walk_sampled_acceptance(

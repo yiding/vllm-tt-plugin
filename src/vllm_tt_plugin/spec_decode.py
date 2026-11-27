@@ -25,7 +25,7 @@ the fields a verify return must carry for it.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     import torch
@@ -54,6 +54,17 @@ if TYPE_CHECKING:
 #                  that leaves an authoritative count on the device.
 ACCEPT_MODE_LOGITS = "logits"
 ACCEPT_MODE_ARGMAX_IDS = "argmax_ids"
+
+# A model capability (``model_capabilities`` key). A model declaring it answers
+# an ``argmax_ids`` verify whose greedy rows ask for logprobs: the runner sends
+# ``spec_logprobs`` (the step's ``max_num_logprobs``) with such a verify, and
+# the ``VerifyOutput`` carries ``logprobs`` (``ColumnLogprobs``) beside the ids.
+# The model computes them with vLLM's own ``Sampler.compute_logprobs`` and
+# ``Sampler.gather_logprobs`` over each verify column's full-vocabulary logits,
+# each column's entry for the column's argmax id, so the committed columns'
+# entries are what a ``logits`` walk returns for the same logits. Only a step
+# whose every row is greedy uses it; a step with a random row stays ``logits``.
+CAPABILITY_SPEC_ARGMAX_LOGPROBS = "spec_argmax_logprobs"
 ACCEPT_MODE_FUSED_SAMPLE = "fused_sample"
 ACCEPT_MODES = frozenset(
     {ACCEPT_MODE_LOGITS, ACCEPT_MODE_ARGMAX_IDS, ACCEPT_MODE_FUSED_SAMPLE}
@@ -390,6 +401,19 @@ class DraftOutput:
     draft_scores: "torch.Tensor | None" = None
 
 
+class ColumnLogprobs(NamedTuple):
+    """Per verify column logprobs of an ``argmax_ids`` verify
+    (``CAPABILITY_SPEC_ARGMAX_LOGPROBS``): ``Sampler.gather_logprobs``'s three
+    tensors with the leading ``[B, 1+K]`` of the candidate block, for the
+    column's argmax id: ``logprob_token_ids`` and ``logprobs``
+    ``[B, 1+K, n + 1]``, ``selected_token_ranks`` ``[B, 1+K]``. Rows and
+    columns the walk does not commit may hold anything."""
+
+    logprob_token_ids: "torch.Tensor"
+    logprobs: "torch.Tensor"
+    selected_token_ranks: "torch.Tensor"
+
+
 @dataclass(frozen=True)
 class VerifyOutput:
     """What one verify call returns, and the mode that says which fields apply.
@@ -415,8 +439,16 @@ class VerifyOutput:
     # handed back to propose_draft_tokens uninterpreted. None when the model
     # retains it on device.
     hidden: HiddenHandle = None
+    # ``argmax_ids`` only, from a model declaring
+    # CAPABILITY_SPEC_ARGMAX_LOGPROBS when the verify was sent ``spec_logprobs``.
+    logprobs: "ColumnLogprobs | None" = None
 
     def __post_init__(self) -> None:
+        if self.logprobs is not None and self.spec_mode != ACCEPT_MODE_ARGMAX_IDS:
+            raise ValueError(
+                f"VerifyOutput.logprobs is an {ACCEPT_MODE_ARGMAX_IDS!r} field; "
+                f"a {self.spec_mode!r} verify carries none"
+            )
         required = MODE_REQUIRED_FIELDS.get(self.spec_mode)
         if required is None:
             raise ValueError(

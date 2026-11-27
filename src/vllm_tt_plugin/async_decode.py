@@ -1148,7 +1148,11 @@ class TTAsyncDecodeController:
                 context=context,
                 completion_time_ns=time.perf_counter_ns(),
             )
-        walk = self.runner.walk_spec_acceptance(model_input, finalized.tt_out)
+        walk = self.runner.walk_spec_acceptance(
+            model_input,
+            finalized.tt_out,
+            getattr(submission.verify_output, "logprobs", None),
+        )
         prefixes = self.runner.spec_committed_prefixes(
             model_input, walk.committed, walk.counts
         )
@@ -1462,6 +1466,15 @@ class TTAsyncDecodeController:
         if model_input.num_valid_drafts is not None:
             kwargs["num_valid_drafts"] = model_input.num_valid_drafts
             kwargs["spec_mode"] = model_input.spec_mode
+            # An argmax_ids verify carrying a logprobs row (only chosen for a
+            # model declaring spec_argmax_logprobs): the model answers them.
+            max_num_logprobs = getattr(model_input, "max_num_logprobs", None)
+            if (
+                model_input.spec_mode == ACCEPT_MODE_ARGMAX_IDS
+                and max_num_logprobs
+                and max_num_logprobs[0] is not None
+            ):
+                kwargs["spec_logprobs"] = int(max_num_logprobs[0])
         if model_input.accepted_counts is not None:
             kwargs["accepted_counts"] = model_input.accepted_counts
         spec_predecessor = getattr(model_input, "spec_predecessor", None)
