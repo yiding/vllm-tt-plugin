@@ -61,6 +61,7 @@ def reset_tt_platform_class_state():
         "_tt_original_process_inputs", unset
     )
     saved_add_streaming_input_request = async_llm.AsyncLLM._add_streaming_input_request
+    saved_generate = async_llm.AsyncLLM.generate
     saved_original_add_streaming_input_request = async_llm.__dict__.get(
         "_tt_original_add_streaming_input_request", unset
     )
@@ -127,6 +128,7 @@ def reset_tt_platform_class_state():
         engine_core._tt_original_pause_scheduler = saved_original_pause_scheduler
 
     async_llm.AsyncLLM._add_streaming_input_request = saved_add_streaming_input_request
+    async_llm.AsyncLLM.generate = saved_generate
     if saved_original_add_streaming_input_request is unset:
         async_llm.__dict__.pop("_tt_original_add_streaming_input_request", None)
     else:

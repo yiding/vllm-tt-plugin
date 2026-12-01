@@ -1154,6 +1154,100 @@ def _install_tt_input_processor_patch() -> None:
     input_processor.InputProcessor.process_inputs = process_inputs_tt
 
 
+def _eager_request_validation(
+    engine: Any,
+    prompt: Any,
+    params: Any,
+    lora_request: Any,
+    data_parallel_rank: int | None,
+) -> None:
+    """Run ``InputProcessor.process_inputs``'s pure request checks now.
+
+    The same calls, in the same order, on the same rendered input, as the
+    lazy ``add_request`` makes before it changes any state: the params checks
+    (``SamplingParams.verify``, logits-processor arguments), the LoRA check,
+    the data-parallel rank, ``current_platform.validate_request`` (the TT
+    admission and any guard a model installed on it) and the prompt checks.
+    The params checks need the supported tasks, which ``AsyncLLM`` caches
+    once a server has asked for them at startup; before that they are left to
+    ``add_request``. Anything raised here would have been raised by
+    ``add_request`` too, only after the HTTP response of a streaming request
+    had started.
+    """
+    from vllm.inputs import split_enc_dec_input
+    from vllm.platforms import current_platform
+
+    processor = engine.input_processor
+    supported_tasks = getattr(engine, "_supported_tasks", None)
+    if supported_tasks is not None:
+        processor._validate_params(params, supported_tasks)
+    processor._validate_lora(lora_request)
+    parallel_config = processor.vllm_config.parallel_config
+    num_ranks = (
+        parallel_config.data_parallel_size_local
+        if parallel_config.local_engines_only
+        else parallel_config.data_parallel_size
+    )
+    if data_parallel_rank is not None and not (0 <= data_parallel_rank < num_ranks):
+        return  # process_inputs raises its own error for this; stop checking
+    token = _tt_request_vllm_config.set(processor.vllm_config)
+    try:
+        current_platform.validate_request(prompt, params)
+    finally:
+        _tt_request_vllm_config.reset(token)
+    encoder_input, decoder_input = split_enc_dec_input(prompt)
+    processor._validate_model_inputs(encoder_input, decoder_input)
+
+
+def _install_tt_eager_request_validation_patch() -> None:
+    """Refuse an unservable request before its HTTP response starts.
+
+    The OpenAI servers call ``AsyncLLM.generate`` without awaiting it and, for
+    a streaming request, return the generator as the response body. Its first
+    step, ``add_request`` -> ``process_inputs``, is where vLLM's params checks
+    and ``validate_request`` (every TT admission refusal: speculative
+    controls, penalties on batched lanes, prompt logprobs, ...) raise. So a
+    refusal reached a streaming client as an error event inside a ``200``
+    stream. This wraps ``generate`` in a plain function that runs those checks
+    first (:func:`_eager_request_validation`) and then returns upstream's
+    generator unchanged: a refused request raises inside the handler, which
+    vLLM's exception handlers turn into a ``400`` before any byte is sent,
+    streaming or not. Served requests are untouched: the checks are pure and
+    ``add_request`` still runs them as before.
+
+    Only rendered inputs (the servers' ``EngineInput`` dicts) with
+    ``SamplingParams`` are checked eagerly; raw prompts, ``EngineCoreRequest``
+    objects and streaming-input generators keep the lazy path.
+
+    TODO: remove once vLLM validates requests before streaming starts.
+    """
+    import vllm.v1.engine.async_llm as async_llm
+    from vllm.sampling_params import SamplingParams
+
+    original = async_llm.AsyncLLM.generate
+    if getattr(original, "_tt_eager_validation", False):
+        return
+
+    @wraps(original)
+    def generate(self, prompt, sampling_params, request_id, *args, **kwargs):
+        if (
+            isinstance(prompt, dict)
+            and "type" in prompt
+            and isinstance(sampling_params, SamplingParams)
+        ):
+            _eager_request_validation(
+                self,
+                prompt,
+                sampling_params,
+                kwargs.get("lora_request"),
+                kwargs.get("data_parallel_rank"),
+            )
+        return original(self, prompt, sampling_params, request_id, *args, **kwargs)
+
+    generate._tt_eager_validation = True  # type: ignore[attr-defined]
+    async_llm.AsyncLLM.generate = generate
+
+
 def _install_tt_dp_prefix_cache_routing_patch() -> None:
     """Route a standard-DP request to the engine holding its cached prefix.
 
@@ -2439,6 +2533,7 @@ class TTPlatform(Platform):
                 model_config.generation_config = "vllm"
 
         _install_tt_input_processor_patch()
+        _install_tt_eager_request_validation_patch()
         _install_tt_dp_prefix_cache_routing_patch()
         if is_block_output_model:
             _install_block_output_streaming_input_patch()
