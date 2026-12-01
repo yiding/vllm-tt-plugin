@@ -648,3 +648,54 @@ def test_device_penalties_follow_model_capability(declared, has_penalties):
     )
     expected = not (has_penalties and declared is False)
     assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected
+
+
+@pytest.mark.parametrize(
+    ("served", "presence", "frequency", "repetition", "expected"),
+    [
+        # The model serves presence / frequency on device: those rows stay.
+        (["presence_penalty", "frequency_penalty"], [1.5, 0.0], [0.0, 0.5], [1.0, 1.0], True),
+        (["presence_penalty", "frequency_penalty"], [-1.0, 0.0], [0.0, -0.5], [1.0, 1.0], True),
+        # A penalty outside the declared set keeps the whole step on host.
+        (["presence_penalty", "frequency_penalty"], [1.5, 0.0], [0.0, 0.0], [1.0, 1.1], False),
+        (["presence_penalty"], [0.0, 0.0], [0.5, 0.0], [1.0, 1.0], False),
+        # No declaration keeps supports_device_penalties=False as before.
+        (None, [1.5, 0.0], [0.0, 0.0], [1.0, 1.0], False),
+        ([], [1.5, 0.0], [0.0, 0.0], [1.0, 1.0], False),
+    ],
+)
+def test_device_penalties_partial_capability(
+    served, presence, frequency, repetition, expected
+):
+    capabilities = {"supports_device_penalties": False}
+    if served is not None:
+        capabilities["device_penalties"] = served
+    runner = SimpleNamespace(
+        sample_on_device_mode="all",
+        seeded_sampling_policy="auto",
+        num_devices=4,
+        tt_data_parallel_size=1,
+        model=SimpleNamespace(model_capabilities=capabilities),
+        model_config=SimpleNamespace(logits_processors=[]),
+        input_batch=SimpleNamespace(
+            no_penalties=False,
+            req_id_to_index={"a": 0, "b": 1},
+            no_allowed_token_ids=True,
+            max_num_logprobs=None,
+            sampling=SimpleNamespace(
+                presence_penalty=torch.tensor(presence),
+                frequency_penalty=torch.tensor(frequency),
+                repetition_penalty=torch.tensor(repetition),
+                bad_words_token_ids={},
+                has_active_logitsprocs=lambda: False,
+            ),
+        ),
+    )
+    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is expected
+    # A prefill subset only judges its submitted rows.
+    assert (
+        TTModelRunner.check_perform_device_sampling(
+            runner, True, False, sampling_rows=[1]
+        )
+        is (expected or (served is not None and len(served) > 0 and repetition[1] == 1.0))
+    )

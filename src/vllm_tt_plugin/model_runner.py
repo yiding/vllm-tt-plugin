@@ -302,6 +302,27 @@ def _notify_model_slot_moves(runner, moves: dict[int, int]) -> None:
 _SUPPORTED_MM_MODALITIES = frozenset({"image", "video", "audio"})
 
 
+_PENALTY_NEUTRAL = (
+    ("presence_penalty", 0.0),
+    ("frequency_penalty", 0.0),
+    ("repetition_penalty", 1.0),
+)
+
+
+def _penalties_served(sampling, rows, served) -> bool:
+    """Whether every penalty of ``rows`` that is not neutral is one the model
+    declared in ``device_penalties`` (its device route serves those)."""
+    if not rows:
+        return True
+    for name, neutral in _PENALTY_NEUTRAL:
+        if name in served:
+            continue
+        values = getattr(sampling, name)[rows]
+        if bool((values != neutral).any()):
+            return False
+    return True
+
+
 class TTModelRunner:
     def __init__(
         self,
@@ -4403,7 +4424,18 @@ class TTModelRunner:
         if not input_batch.no_penalties and not self.model.model_capabilities.get(
             "supports_device_penalties", True
         ):
-            return False
+            # A model may serve some penalties on its device route
+            # (``device_penalties``: the SamplingParams names it serves).
+            # Every submitted row's other penalties must then be neutral.
+            served = self.model.model_capabilities.get("device_penalties") or ()
+            if not served or not _penalties_served(
+                input_batch.sampling,
+                list(input_batch.req_id_to_index.values())
+                if sampling_rows is None
+                else sampling_rows,
+                served,
+            ):
+                return False
         has_always_host_only_sampling_params = (
             not input_batch.no_allowed_token_ids  # allowed_token_ids set
             or input_batch.sampling.bad_words_token_ids  # bad_words set
