@@ -71,6 +71,7 @@ def _request(
     temperature: float = 0.0,
     presence_penalty: float = 0.0,
     logprobs: int | None = None,
+    **penalties: float,
 ) -> CachedRequestState:
     return CachedRequestState(
         req_id=req_id,
@@ -80,6 +81,7 @@ def _request(
             temperature=temperature,
             presence_penalty=presence_penalty,
             logprobs=logprobs,
+            **penalties,
         ),
         generator=None,
         block_ids=([0],),
@@ -94,6 +96,7 @@ def _add_decoding_request(
     temperature: float = 0.0,
     presence_penalty: float = 0.0,
     logprobs: int | None = None,
+    **penalties: float,
 ) -> CachedRequestState:
     """Add a request whose whole history is computed, so it decodes next."""
     request = _request(
@@ -102,6 +105,7 @@ def _add_decoding_request(
         temperature=temperature,
         presence_penalty=presence_penalty,
         logprobs=logprobs,
+        **penalties,
     )
     batch.add_request(request)
     return request
@@ -585,6 +589,61 @@ def test_a_model_that_draws_its_ids_drafts_a_sampled_row_on_a_device_sampled_ste
     assert model_input.spec_mode is None and model_input.perform_device_sampling is True
     runner._publish_draft("penalised", [31, 32], model_input.perform_device_sampling)
     assert "penalised" not in runner._proposed_draft_token_ids
+
+
+@pytest.mark.parametrize("device_sampled", [False, True])
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize(
+    "penalty", ["presence_penalty", "frequency_penalty", "repetition_penalty"]
+)
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_a_penalty_the_model_serves_on_the_device_keeps_its_drafts(
+    penalty, declared, device_sampled, temperature
+):
+    """``device_penalties``: a model whose device-sampled ``argmax_ids`` verify
+    draws under the row's penalty history lists the penalties it serves, and
+    a request carrying only those is certifiable on a device-sampled step, so
+    its drafts stand and the step stays the id walk. Repetition, which no
+    model declares here, keeps withholding; so does any penalty on a
+    host-sampled step or on a model without the declaration.
+    """
+    batch = _batch()
+    request = _add_decoding_request(
+        batch, "penalised", temperature=temperature, **{penalty: 1.5}
+    )
+    requests = {"greedy": _add_decoding_request(batch, "greedy"), "penalised": request}
+    runner = _fake_runner(
+        batch,
+        requests,
+        supports_narrow_decode=True,
+        spec_ids_are_sampled=True,
+        device_sampled=device_sampled,
+    )
+    if declared:
+        runner.model.model_capabilities["device_penalties"] = (
+            "presence_penalty",
+            "frequency_penalty",
+        )
+    attr = penalty.replace("_penalty", "_penalties_reqs")
+    assert "penalised" in getattr(runner.input_batch, attr)
+    served = declared and device_sampled and penalty != "repetition_penalty"
+    assert runner._request_is_speculable("penalised", device_sampled) is served
+    model_input = _decode(
+        runner, "greedy", "penalised", drafts=_drafts(greedy=[21, 22])
+    )
+    if served:
+        assert model_input.spec_mode == ACCEPT_MODE_ARGMAX_IDS
+        assert model_input.perform_device_sampling is True
+        runner._publish_draft(
+            "penalised", [31, 32], model_input.perform_device_sampling
+        )
+        assert runner._proposed_draft_token_ids["penalised"] == [31, 32]
+    else:
+        assert model_input.spec_mode is None
+        runner._publish_draft(
+            "penalised", [31, 32], model_input.perform_device_sampling
+        )
+        assert "penalised" not in runner._proposed_draft_token_ids
 
 
 @pytest.mark.parametrize("device_sampled", [False, True])

@@ -1792,7 +1792,11 @@ class TTModelRunner:
         rejection sampling, so on such a step (``device_sampled``) a sampled
         request is certifiable; on a host-sampled step it is not, because the
         ids would be the argmax. A penalised request stays uncertifiable
-        either way: the draws carry no penalty history.
+        either way unless the model also lists that penalty in
+        ``device_penalties``: then its draws on such a step are taken under
+        the row's penalty history (the draft-extended output counts), so the
+        id walk stays exact for it too. Penalties the model does not list keep
+        withholding.
 
         A greedy request is still not certifiable when a control moves its
         argmax or asks for more than ids: a grammar, an allowlist, a bad word
@@ -1815,11 +1819,21 @@ class TTModelRunner:
         # history, so the three penalty sets keep withholding.
         if not draws_ids and req_id in getattr(batch, "random_reqs", ()):
             return False
-        for attr in (
-            "presence_penalties_reqs",
-            "frequency_penalties_reqs",
-            "repetition_penalties_reqs",
+        # A model whose device route serves some penalties (``device_penalties``)
+        # draws its sampled ids under the row's penalty history for those: under
+        # ``draws_ids`` their sets stop withholding.
+        served = (
+            self.model.model_capabilities.get("device_penalties") or ()
+            if draws_ids
+            else ()
+        )
+        for attr, name in (
+            ("presence_penalties_reqs", "presence_penalty"),
+            ("frequency_penalties_reqs", "frequency_penalty"),
+            ("repetition_penalties_reqs", "repetition_penalty"),
         ):
+            if name in served:
+                continue
             if req_id in getattr(batch, attr, ()):
                 return False
         req_state = getattr(self, "requests", {}).get(req_id)
