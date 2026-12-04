@@ -76,6 +76,7 @@ ordinary verify; a chained verify differs as follows.
 | Item | Chained verify |
 |---|---|
 | `spec_predecessor` | Keyword argument of `decode_forward`: the `VerifyOutput` the model returned for the verify submitted just before, still unread. Absent on every other call. |
+| `early_next_pass` | Keyword argument of `decode_forward` on an `argmax_ids` verify of a synchronous step, for a model declaring `supports_early_next_pass`: the gate `vllm_tt_plugin.early_next_pass.EarlyNextPassGate`. Absent on every other call. |
 | Live rows | Every live row of the call is a live row of the predecessor at the same row index. A predecessor row whose request finished is a padding row of the call. |
 | `tokens`, `start_pos` | Placeholders on live rows: `PLACEHOLDER_TOKEN_ID` in every column, and the positions of a predecessor that accepted all its drafts (its column-0 position plus `1 + K + j` in column `j`). Padding rows as on any verify. |
 | `num_valid_drafts` | On live rows, the most drafts the row may verify (`SpecPlan.draft_cap` of the step's live rows). |

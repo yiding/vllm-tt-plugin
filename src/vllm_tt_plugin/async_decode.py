@@ -13,6 +13,7 @@ import torch
 import ttnn
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 
+from vllm_tt_plugin.early_next_pass import EarlyNextPassGate
 from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.model_input import TTCompactedHostLogits
@@ -1480,6 +1481,20 @@ class TTAsyncDecodeController:
         spec_predecessor = getattr(model_input, "spec_predecessor", None)
         if spec_predecessor is not None:
             kwargs["spec_predecessor"] = spec_predecessor
+        elif (
+            model_input.spec_mode == ACCEPT_MODE_ARGMAX_IDS
+            and getattr(model_input, "row_req_ids", None)
+            and getattr(runner.model, "model_capabilities", {}).get(
+                "supports_early_next_pass", False
+            )
+        ):
+            # The model may start the next verify before it returns, when the
+            # gate finds the next step certain (``early_next_pass``).
+            kwargs["early_next_pass"] = EarlyNextPassGate(
+                model_input.row_req_ids,
+                getattr(model_input, "live_rows", None),
+                int(model_input.input_tokens.shape[-1]),
+            )
         if perform_device_sampling:
             sampling_param_dict = {
                 field.name: (

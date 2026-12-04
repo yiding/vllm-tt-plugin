@@ -11,8 +11,16 @@ def register() -> None:
     from vllm_tt_plugin.model_registry import register_tt_models_from_plugin
 
     register_tt_models_from_plugin()
+    _install_engine_core_registry()
     _register_tt_reasoning_parsers()
     _register_tt_tool_parsers()
+
+
+def _install_engine_core_registry() -> None:
+    # The early-next-pass gate reads the engine core's queues and scheduler.
+    from vllm_tt_plugin.early_next_pass import install_engine_core_registry
+
+    install_engine_core_registry()
 
 
 # Parsers for TT-served models that upstream vLLM lacks. Registered lazily and

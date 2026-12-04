@@ -76,6 +76,11 @@ def reset_tt_platform_class_state():
     saved_original_pause_scheduler = engine_core.__dict__.get(
         "_tt_original_pause_scheduler", unset
     )
+    # The early-next-pass engine-core registry (``early_next_pass``).
+    saved_run_busy_loop = engine_core.EngineCoreProc.__dict__["run_busy_loop"]
+    saved_original_run_busy_loop = engine_core.__dict__.get(
+        "_tt_original_run_busy_loop", unset
+    )
     # The DP routing patch wraps one method the load-balancing client defines
     # and one it inherits, so each is restored to its own class dict state.
     dp_client = core_client.DPLBAsyncMPClient
@@ -126,6 +131,11 @@ def reset_tt_platform_class_state():
         engine_core.__dict__.pop("_tt_original_pause_scheduler", None)
     else:
         engine_core._tt_original_pause_scheduler = saved_original_pause_scheduler
+    engine_core.EngineCoreProc.run_busy_loop = saved_run_busy_loop
+    if saved_original_run_busy_loop is unset:
+        engine_core.__dict__.pop("_tt_original_run_busy_loop", None)
+    else:
+        engine_core._tt_original_run_busy_loop = saved_original_run_busy_loop
 
     async_llm.AsyncLLM._add_streaming_input_request = saved_add_streaming_input_request
     async_llm.AsyncLLM.generate = saved_generate
