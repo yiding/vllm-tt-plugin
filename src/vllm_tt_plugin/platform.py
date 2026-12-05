@@ -685,6 +685,53 @@ def _register_kolibri1_hf_config() -> None:
     AutoConfig.register("kolibri1", Kolibri1Config, exist_ok=True)
 
 
+def _register_qwen4_moe_hf_configs() -> None:
+    """Make ``model_type: qwen4_moe`` (and its text / vision parts) loadable by
+    ``AutoConfig``.
+
+    The pinned Transformers knows the family only as ``qwen4_exp``. The
+    ``qwen4_moe`` checkpoints share its config schema; later Transformers
+    releases define these classes the same way, as the ``qwen4_exp`` classes
+    under another model_type. Without them vLLM's config load fails before any
+    architecture lookup, so they are registered in every process. A no-op
+    when Transformers already defines the type.
+    """
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    if "qwen4_moe" in CONFIG_MAPPING and not getattr(
+        CONFIG_MAPPING["qwen4_moe"], "_tt_registered", False
+    ):
+        return
+    try:
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import (
+            Qwen4ExpConfig,
+            Qwen4ExpTextConfig,
+            Qwen4ExpVisionConfig,
+        )
+    except ImportError:
+        return
+
+    class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+        model_type = "qwen4_moe_text"
+        _tt_registered = True
+
+    class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+        model_type = "qwen4_moe_vision"
+        _tt_registered = True
+
+    class Qwen4MoeConfig(Qwen4ExpConfig):
+        model_type = "qwen4_moe"
+        sub_configs = {
+            "vision_config": Qwen4MoeVisionConfig,
+            "text_config": Qwen4MoeTextConfig,
+        }
+        _tt_registered = True
+
+    for config_class in (Qwen4MoeConfig, Qwen4MoeTextConfig, Qwen4MoeVisionConfig):
+        AutoConfig.register(config_class.model_type, config_class, exist_ok=True)
+
+
 def _register_model_if_missing(ModelRegistry, model_arch: str, model_path: str) -> None:
     """Register `model_arch` only if not already registered.
 
@@ -1708,6 +1755,11 @@ def register_tt_models(register_test_models=False) -> None:
     )
     for arch in ("Kolibri1ForCausalLM", "TTKolibri1ForCausalLM"):
         _register_model_if_missing(ModelRegistry, arch, _kolibri1_target)
+
+    # ``model_type: qwen4_moe`` checkpoints: the pinned Transformers has no
+    # config class for the type, so it is registered in every process, like
+    # kolibri1 above.
+    _register_qwen4_moe_hf_configs()
 
     # DiffusionGemma registers above the builtin-map switch: one complete
     # 256-token canvas per model step. Upstream owns the bare
