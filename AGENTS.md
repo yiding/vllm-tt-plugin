@@ -444,9 +444,10 @@ The same autouse fixture, `reset_tt_platform_class_state` in
 installs: `InputProcessor.process_inputs`,
 `AsyncLLM._add_streaming_input_request`, `AsyncLLM.generate`,
 `EngineCore.reset_prefix_cache`,
-`EngineCore.pause_scheduler`, `EngineCoreProc.pause_scheduler`, and the
-`_tt_original_*` markers. A new `_install_*_patch` must extend that restore
-set. A leaked wrapper raises in unrelated tests.
+`EngineCore.pause_scheduler`, `EngineCoreProc.pause_scheduler`,
+`SpeculativeConfig.hf_config_override`, and the `_tt_original_*` markers. A
+new `_install_*_patch` must extend that restore set. A leaked wrapper raises in
+unrelated tests.
 
 **`tests/tt/conftest.py` deliberately neutralizes that fixture by using the
 same name.** Those tests drive a server over HTTP and never touch

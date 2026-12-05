@@ -40,6 +40,7 @@ def reset_tt_platform_class_state():
     import vllm.v1.engine.core as engine_core
     import vllm.v1.engine.core_client as core_client
     import vllm.v1.engine.input_processor as input_processor
+    from vllm.config.speculative import SpeculativeConfig
     from vllm.entrypoints.launchers.utils import server_utils
 
     from vllm_tt_plugin.platform import TTPlatform
@@ -96,8 +97,21 @@ def reset_tt_platform_class_state():
         )
     }
 
+    # The mtp draft-config mapping (``_install_tt_mtp_model_type_patch``).
+    spec_config = SpeculativeConfig
+    saved_spec_config_attrs = {
+        name: spec_config.__dict__.get(name, unset)
+        for name in ("hf_config_override", "_tt_original_hf_config_override")
+    }
+
     yield
 
+    for name, value in saved_spec_config_attrs.items():
+        if value is unset:
+            if name in spec_config.__dict__:
+                delattr(spec_config, name)
+        else:
+            setattr(spec_config, name, value)
     for name, value in saved_dp_client_methods.items():
         if value is unset:
             if name in dp_client.__dict__:

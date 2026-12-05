@@ -732,6 +732,48 @@ def _register_qwen4_moe_hf_configs() -> None:
         AutoConfig.register(config_class.model_type, config_class, exist_ok=True)
 
 
+# Model types the ``mtp`` speculative method maps to an upstream MTP draft type
+# that upstream's ``SpeculativeConfig.hf_config_override`` does not list.
+TT_MTP_MODEL_TYPE_MAP = {
+    "qwen4_moe": "qwen4_exp_mtp",
+    "qwen4_moe_text": "qwen4_exp_mtp",
+}
+
+
+def _tt_hf_config_override(hf_config: Any) -> Any:
+    """Upstream's draft config override, with :data:`TT_MTP_MODEL_TYPE_MAP`
+    applied first. Module level so the draft ``ModelConfig`` stays picklable."""
+    from vllm.config.speculative import SpeculativeConfig
+
+    original = getattr(
+        SpeculativeConfig,
+        "_tt_original_hf_config_override",
+        SpeculativeConfig.hf_config_override,
+    )
+    mapped = TT_MTP_MODEL_TYPE_MAP.get(getattr(hf_config, "model_type", None))
+    if mapped is not None:
+        hf_config.model_type = mapped
+    return original(hf_config)
+
+
+def _install_tt_mtp_model_type_patch() -> None:
+    """Map :data:`TT_MTP_MODEL_TYPE_MAP`'s model types for the ``mtp`` method.
+
+    Upstream's ``SpeculativeConfig.hf_config_override`` turns a target config
+    into its MTP draft config by model type. The mapped types take the branch
+    of the upstream type they map to; every other model type, the upstream
+    branches themselves included, is left as it was.
+    """
+    from vllm.config.speculative import SpeculativeConfig
+
+    if hasattr(SpeculativeConfig, "_tt_original_hf_config_override"):
+        return
+    SpeculativeConfig._tt_original_hf_config_override = staticmethod(
+        SpeculativeConfig.hf_config_override
+    )
+    SpeculativeConfig.hf_config_override = staticmethod(_tt_hf_config_override)
+
+
 def _register_model_if_missing(ModelRegistry, model_arch: str, model_path: str) -> None:
     """Register `model_arch` only if not already registered.
 
@@ -1758,8 +1800,11 @@ def register_tt_models(register_test_models=False) -> None:
 
     # ``model_type: qwen4_moe`` checkpoints: the pinned Transformers has no
     # config class for the type, so it is registered in every process, like
-    # kolibri1 above.
+    # kolibri1 above. Their checkpoint MTP serves through the ``mtp`` method,
+    # whose draft config upstream maps by model type: the mapping is extended
+    # here, in the same processes, for the same types.
     _register_qwen4_moe_hf_configs()
+    _install_tt_mtp_model_type_patch()
 
     # DiffusionGemma registers above the builtin-map switch: one complete
     # 256-token canvas per model step. Upstream owns the bare
