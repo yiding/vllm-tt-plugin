@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 import json
+import pickle
 
 import vllm.config  # noqa: F401  # finish vLLM init before the plugin package
 
@@ -57,3 +58,48 @@ def test_nemochonk_config_json_loads_through_vllm_model_config(tmp_path, monkeyp
     assert model_config.hf_config.model_type == "nemochonk"
     assert model_config.get_head_size() == 256
     assert model_config.get_vocab_size() == 262144
+
+
+def test_mtp_draft_config_maps_nemochonk_to_the_upstream_mtp_branch():
+    from transformers import AutoConfig
+    from vllm.config.speculative import SpeculativeConfig
+
+    tt_platform._register_nemochonk_hf_config()
+    tt_platform._install_tt_mtp_model_type_patch()
+
+    draft = SpeculativeConfig.hf_config_override(AutoConfig.for_model(**CONFIG))
+    assert draft.model_type == "deepseek_mtp"
+    assert draft.architectures == ["DeepSeekMTPModel"]
+    assert draft.n_predict == 1
+
+    # The draft override vLLM hands the draft ModelConfig stays picklable.
+    override = SpeculativeConfig.compose_draft_hf_overrides(None)
+    assert (
+        pickle.loads(pickle.dumps(override))(AutoConfig.for_model(**CONFIG)).model_type
+        == "deepseek_mtp"
+    )
+
+
+def test_mtp_speculative_config_builds_for_a_nemochonk_target(tmp_path, monkeypatch):
+    from vllm import ModelRegistry
+    from vllm.config import ModelConfig, ParallelConfig
+    from vllm.config.speculative import SpeculativeConfig
+
+    tt_platform._register_nemochonk_hf_config()
+    tt_platform._install_tt_mtp_model_type_patch()
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG))
+    monkeypatch.setattr(ModelRegistry, "models", dict(ModelRegistry.models))
+    ModelRegistry.register_model(
+        "NemoChonkForCausalLM", "vllm.model_executor.models.llama:LlamaForCausalLM"
+    )
+    target = ModelConfig(model=str(tmp_path), config_format="hf", max_model_len=32768)
+    speculative = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=2,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert speculative.method == "mtp"
+    # vLLM points the method at the target checkpoint (the plugin requires it).
+    assert speculative.model == str(tmp_path)
+    assert speculative.draft_model_config.hf_config.model_type == "deepseek_mtp"

@@ -756,6 +756,10 @@ def _register_qwen4_moe_hf_configs() -> None:
 TT_MTP_MODEL_TYPE_MAP = {
     "qwen4_moe": "qwen4_exp_mtp",
     "qwen4_moe_text": "qwen4_exp_mtp",
+    # NemoChonk's MTP drafter runs in the TT model (checkpoint_mtp); vLLM only
+    # builds, and never loads, the draft config. deepseek_mtp's branch needs
+    # nothing but num_nextn_predict_layers from the config.
+    "nemochonk": "deepseek_mtp",
 }
 
 
@@ -1826,7 +1830,8 @@ def register_tt_models(register_test_models=False) -> None:
     _install_tt_mtp_model_type_patch()
 
     # ``model_type: nemochonk``: no config class in the pinned Transformers,
-    # registered in every process like kolibri1 and qwen4_moe above.
+    # registered in every process like kolibri1 and qwen4_moe above. Its
+    # ``mtp`` draft type is in TT_MTP_MODEL_TYPE_MAP (installed above).
     _register_nemochonk_hf_config()
 
     # DiffusionGemma registers above the builtin-map switch: one complete
