@@ -324,6 +324,9 @@ contain per-row Python lists: `temperature`, `top_k`, `top_p`,
 `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`,
 `num_logprobs`, and `enable_log_probs`. The plugin converts unspecified seeds
 to `None` and pads decode sampling rows with neutral defaults.
+A model declaring `device_min_p` receives `TTMinPSamplingParams` instead: the
+same fields plus `min_p` (per row, 0.0 = off), which its device sampler must
+apply. See the [capability reference](MODEL_CAPABILITIES.md#sampling-and-async-capabilities).
 
 `supports_sample_on_device` permits device sampling; the declaration does not
 force device sampling. `TTModelRunner.check_perform_device_sampling` selects

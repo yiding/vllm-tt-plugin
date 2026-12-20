@@ -12,7 +12,7 @@ without importing the runner.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 import numpy as np
@@ -86,6 +86,50 @@ class TTSamplingParams:
     enable_log_probs: torch.Tensor | list[bool] | None = None
 
 
+@dataclass(frozen=True)
+class TTMinPSamplingParams(TTSamplingParams):
+    """``TTSamplingParams`` plus each row's ``min_p`` (0.0 = off).
+
+    The runner builds its rows with this class. A model receives it only when it
+    declares ``model_capabilities["device_min_p"]``; every other model receives
+    the plain ``TTSamplingParams`` without the field (``model_sampling_fields``),
+    so models that rebuild their own sampling dataclass from these fields are
+    unaffected.
+    """
+
+    min_p: torch.Tensor | list[float] | float = 0.0
+
+
+def declares_device_min_p(model: Any) -> bool:
+    """Whether the loaded model declares ``device_min_p``: its device sampler
+    applies each row's min_p (``TTMinPSamplingParams``), so min_p does not
+    route a step to host sampling."""
+    capabilities = getattr(model, "model_capabilities", None) or {}
+    return bool(capabilities.get("device_min_p", False))
+
+
+def model_sampling_fields(
+    sampling: TTSamplingParams, device_min_p: bool
+) -> tuple[type[TTSamplingParams], dict[str, Any]]:
+    """The class and per-row fields (tensors as Python lists) of the
+    ``sampling_params`` a model call receives: ``min_p`` and
+    ``TTMinPSamplingParams`` only for a model declaring ``device_min_p``."""
+    out: dict[str, Any] = {}
+    for f in fields(TTSamplingParams):
+        value = getattr(sampling, f.name)
+        out[f.name] = value.tolist() if isinstance(value, torch.Tensor) else value
+    if not device_min_p:
+        return TTSamplingParams, out
+    if not isinstance(sampling, TTMinPSamplingParams):
+        raise ValueError(
+            "a model declaring device_min_p needs per-row min_p, but the step's "
+            f"sampling rows are a {type(sampling).__name__}"
+        )
+    min_p = sampling.min_p
+    out["min_p"] = min_p.tolist() if isinstance(min_p, torch.Tensor) else min_p
+    return TTMinPSamplingParams, out
+
+
 def slice_tt_sampling_params(
     sampling: TTSamplingParams, rows: torch.Tensor | list[int]
 ) -> TTSamplingParams:
@@ -95,7 +139,7 @@ def slice_tt_sampling_params(
     means the sampled token only).
     """
     num_logprobs = sampling.num_logprobs[rows]
-    return TTSamplingParams(
+    return TTMinPSamplingParams(
         temperature=sampling.temperature[rows],
         top_k=sampling.top_k[rows],
         top_p=sampling.top_p[rows],
@@ -105,6 +149,7 @@ def slice_tt_sampling_params(
         seed=sampling.seed[rows],
         num_logprobs=num_logprobs,
         enable_log_probs=num_logprobs >= 0,
+        min_p=sampling.min_p[rows],
     )
 
 

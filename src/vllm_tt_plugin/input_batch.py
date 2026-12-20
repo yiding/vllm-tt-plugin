@@ -215,6 +215,9 @@ class SamplingInputBatch:
         "repetition_penalty": 1.0,
         "seed": SEED_NONE_SENTINEL,  # Sentinel represents None (no seed)
         "num_logprobs": LOGPROBS_NONE_SENTINEL,
+        # Per-row min_p for models declaring ``device_min_p``
+        # (``TTMinPSamplingParams``); host sampling reads vLLM's processor.
+        "min_p": 0.0,
     }
 
     def __init__(self, max_num_reqs: int, logitsprocs: LogitsProcessors | None = None):
@@ -230,6 +233,7 @@ class SamplingInputBatch:
         self.repetition_penalty = default_tensors["repetition_penalty"]
         self.seed = default_tensors["seed"]
         self.num_logprobs = default_tensors["num_logprobs"]
+        self.min_p = default_tensors["min_p"]
         # Asserting that all defaults have corresponding attributes.
         for name in self.DEFAULTS:
             assert hasattr(self, name), (
@@ -259,10 +263,15 @@ class SamplingInputBatch:
         # req_index -> bad_words_token_ids
         self.bad_words_token_ids: dict[int, list[list[int]]] = {}
 
-    def has_active_logitsprocs(self) -> bool:
-        """True if any logits processors have active per-request state."""
+    def has_active_logitsprocs(self, ignore_min_p: bool = False) -> bool:
+        """True if any logits processors have active per-request state.
+
+        ``ignore_min_p``: the model's device sampler applies min_p itself
+        (``device_min_p``), so an active min_p alone does not count."""
         for proc in self.logitsprocs.all:
             if isinstance(proc, MinPLogitsProcessor) and proc.min_p_count:
+                if ignore_min_p:
+                    continue
                 return True
             if isinstance(proc, LogitBiasLogitsProcessor) and proc.biases:
                 return True
@@ -488,6 +497,7 @@ class InputBatch:
         self.sampling.presence_penalty[req_index] = sampling_params.presence_penalty
         self.sampling.frequency_penalty[req_index] = sampling_params.frequency_penalty
         self.sampling.repetition_penalty[req_index] = sampling_params.repetition_penalty
+        self.sampling.min_p[req_index] = sampling_params.min_p
         # Store seed, using sentinel value for None
         self.sampling.seed[req_index] = (
             sampling_params.seed
@@ -659,6 +669,7 @@ class InputBatch:
             ]
             sampling.seed[empty_index] = sampling.seed[last_req_index]
             sampling.num_logprobs[empty_index] = sampling.num_logprobs[last_req_index]
+            sampling.min_p[empty_index] = sampling.min_p[last_req_index]
 
             # Move host-only sampling params
             if last_req_index in self.sampling.generators:

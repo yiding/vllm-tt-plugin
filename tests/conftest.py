@@ -61,6 +61,9 @@ def reset_tt_platform_class_state():
     saved_original_process_inputs = input_processor.__dict__.get(
         "_tt_original_process_inputs", unset
     )
+    from vllm.sampling_params import SamplingParams
+
+    saved_validate_spec_decode = SamplingParams.__dict__["_validate_spec_decode"]
     saved_add_streaming_input_request = async_llm.AsyncLLM._add_streaming_input_request
     saved_generate = async_llm.AsyncLLM.generate
     saved_original_add_streaming_input_request = async_llm.__dict__.get(
@@ -160,6 +163,7 @@ def reset_tt_platform_class_state():
             saved_original_add_streaming_input_request
         )
 
+    SamplingParams._validate_spec_decode = saved_validate_spec_decode
     input_processor.InputProcessor.process_inputs = saved_process_inputs
     if saved_original_process_inputs is unset:
         input_processor.__dict__.pop("_tt_original_process_inputs", None)

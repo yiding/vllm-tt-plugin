@@ -66,6 +66,7 @@ _SUPPORTS_STAGE_INPUTS_KEY = "_tt_supports_stage_inputs"
 _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 _MAMBA_SPEC_LAYERS_KEY = "_tt_mamba_spec_layers"
 _PREFILL_READS_WHOLE_SEQUENCE_KEY = "_tt_prefill_reads_whole_sequence"
+_DEVICE_MIN_P_KEY = "_tt_device_min_p"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -345,6 +346,23 @@ def store_tt_prefill_reads_whole_sequence(
         additional = {}
         vllm_config.additional_config = additional
     additional[_PREFILL_READS_WHOLE_SEQUENCE_KEY] = bool(declared)
+
+
+def get_tt_device_min_p(vllm_config: "VllmConfig") -> bool:
+    """Return whether the model class declares ``device_min_p``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return bool(additional.get(_DEVICE_MIN_P_KEY, False))
+
+
+def store_tt_device_min_p(vllm_config: "VllmConfig", declared: bool) -> None:
+    """Store whether the model class declares ``device_min_p``, for request
+    validation (``SamplingParams._validate_spec_decode``), which runs in the
+    frontend without a model instance."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional[_DEVICE_MIN_P_KEY] = bool(declared)
 
 
 def get_tt_supports_stage_inputs(vllm_config: "VllmConfig") -> bool:

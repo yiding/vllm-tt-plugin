@@ -64,7 +64,11 @@ serve speculative decoding within the following execution limits:
   speculation is configured, before the plugin sees the request. vLLM's
   `build_logitsprocs` builds no min_p processor for a speculating launch, so a
   smaller `min_p` has no effect, and it refuses custom logits processors
-  (`--logits-processors`) when `TTModelRunner` is constructed.
+  (`--logits-processors`) when `TTModelRunner` is constructed. Exception: on a
+  launch whose model declares `device_min_p` and whose plan serves only
+  `argmax_ids`, min_p is admitted, the device sampler applies it on every
+  device-sampled step (verify included), and the runner adds vLLM's min_p
+  processor for host-sampled steps (MODEL_CAPABILITIES.md).
 - **ordinary decode steps inside a speculating launch**, for a model
   declaring `supports_narrow_decode`: a step with nothing to verify is sent as
   that model's own decode call and can overlap, so configuring speculation does

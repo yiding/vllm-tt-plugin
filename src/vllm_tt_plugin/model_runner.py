@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -31,7 +31,11 @@ from vllm.v1.outputs import (
     LogprobsTensors,
     ModelRunnerOutput,
 )
-from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
+from vllm.v1.sample.logits_processor import (
+    LogitsProcessors,
+    MinPLogitsProcessor,
+    build_logitsprocs,
+)
 from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_tt_plugin.async_decode import (
@@ -75,9 +79,12 @@ from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.mamba_state import MambaCacheGroups, mamba_cache_groups
 from vllm_tt_plugin.model_input import (
+    TTMinPSamplingParams,
     TTModelInput,
     TTSamplingParams,
+    declares_device_min_p,
     live_row_index,
+    model_sampling_fields,
     penalty_history,
     penalty_prompt_ids,
     prefill_reads_whole_sequence,
@@ -322,6 +329,27 @@ def _penalties_served(sampling, rows, served) -> bool:
         if bool((values != neutral).any()):
             return False
     return True
+
+
+def add_host_min_p_processor(procs: LogitsProcessors, vllm_config: Any) -> None:
+    """Keep min_p on the host-sampled steps of a speculating ``device_min_p``
+    launch.
+
+    vLLM's ``build_logitsprocs`` builds no min_p processor when speculation is
+    configured, because vLLM refuses min_p on such a launch. A model declaring
+    ``device_min_p`` admits it (``platform._install_tt_spec_min_p_patch``), and
+    its steps that still sample on host (penalties, logprobs, a top-k the device
+    cannot serve) must apply it too. Called from ``load_model``, before the
+    input batch exists, so the processor sees every request's batch update.
+    """
+    if any(isinstance(p, MinPLogitsProcessor) for p in procs.all):
+        return
+    proc = MinPLogitsProcessor(vllm_config, torch.device("cpu"), False)
+    (
+        procs.argmax_invariant
+        if proc.is_argmax_invariant()
+        else procs.non_argmax_invariant
+    ).append(proc)
 
 
 class TTModelRunner:
@@ -619,6 +647,8 @@ class TTModelRunner:
         self.model = loader.load_model(
             vllm_config=self.vllm_config, model_config=self.model_config
         )
+        if declares_device_min_p(self.model) and self.speculative_config is not None:
+            add_host_min_p_processor(self._host_logitsprocs, self.vllm_config)
         if self.supports_device_grammar:
             activate = getattr(self.model, "enable_device_grammar", None)
             if callable(activate):
@@ -1374,7 +1404,7 @@ class TTModelRunner:
             return torch.cat([local, defaults[name][:pad_count]])
 
         num_logprobs = take("num_logprobs")
-        return TTSamplingParams(
+        return TTMinPSamplingParams(
             temperature=take("temperature"),
             top_k=take("top_k"),
             top_p=take("top_p"),
@@ -1384,6 +1414,7 @@ class TTModelRunner:
             seed=take("seed"),
             num_logprobs=num_logprobs,
             enable_log_probs=num_logprobs >= 0,
+            min_p=take("min_p"),
         )
 
     # --- Per-request device state slots (see ``self._req_state_slot``) ---
@@ -4469,8 +4500,13 @@ class TTModelRunner:
         has_always_host_only_sampling_params = (
             not input_batch.no_allowed_token_ids  # allowed_token_ids set
             or input_batch.sampling.bad_words_token_ids  # bad_words set
-            or input_batch.sampling.has_active_logitsprocs()  # min_p, logit_bias,
+            # min_p (unless the model declares device_min_p), logit_bias,
             # min_tokens
+            or (
+                input_batch.sampling.has_active_logitsprocs(ignore_min_p=True)
+                if declares_device_min_p(self.model)
+                else input_batch.sampling.has_active_logitsprocs()
+            )
             or bool(self.model_config.logits_processors)  # custom logitsprocs
         )
         if has_always_host_only_sampling_params:
@@ -4539,20 +4575,14 @@ class TTModelRunner:
         if model_input.stage_inputs is not None:
             kwargs["stage_inputs"] = model_input.stage_inputs
         if model_input.perform_device_sampling:
-            sampling_params = model_input.tt_sampling_params
-            sampling_param_dict = {
-                field.name: (
-                    getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
-                )
-                for field in fields(sampling_params)
-            }
+            sampling_cls, sampling_param_dict = model_sampling_fields(
+                model_input.tt_sampling_params, declares_device_min_p(self.model)
+            )
             sampling_param_dict["seed"] = [
                 None if s == SEED_NONE_SENTINEL else s
                 for s in sampling_param_dict["seed"]
             ]
-            kwargs["sampling_params"] = TTSamplingParams(**sampling_param_dict)
+            kwargs["sampling_params"] = sampling_cls(**sampling_param_dict)
         # The slots go to the model whenever the build supplied them: a stateful
         # model's ``range(N)`` default clobbers live state, DP=1 included.
         empty_slots = model_input.prefill_empty_slots

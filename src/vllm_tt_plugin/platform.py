@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import copy
 import gc
 import json
 import multiprocessing
@@ -21,6 +22,7 @@ from vllm_tt_plugin.config import (
     get_tt_config,
     get_tt_data_parallel_size,
     get_tt_decode_interleave_config,
+    get_tt_device_min_p,
     get_tt_mamba_spec_layers,
     get_tt_max_batch_size,
     get_tt_output_tokens_per_step,
@@ -34,6 +36,7 @@ from vllm_tt_plugin.config import (
     store_tt_adaptive_block_max_prompt_tokens,
     store_tt_adaptive_block_output,
     store_tt_block_kv_extent_tokens,
+    store_tt_device_min_p,
     store_tt_lane_count,
     store_tt_mamba_spec_layers,
     store_tt_output_tokens_per_step,
@@ -1292,7 +1295,13 @@ def _eager_request_validation(
     processor = engine.input_processor
     supported_tasks = getattr(engine, "_supported_tasks", None)
     if supported_tasks is not None:
-        processor._validate_params(params, supported_tasks)
+        # Bound as in ``process_inputs_tt``: the params checks read the
+        # engine's ``device_min_p`` declaration (``_install_tt_spec_min_p_patch``).
+        token = _tt_request_vllm_config.set(processor.vllm_config)
+        try:
+            processor._validate_params(params, supported_tasks)
+        finally:
+            _tt_request_vllm_config.reset(token)
     processor._validate_lora(lora_request)
     parallel_config = processor.vllm_config.parallel_config
     num_ranks = (
@@ -1309,6 +1318,56 @@ def _eager_request_validation(
         _tt_request_vllm_config.reset(token)
     encoder_input, decoder_input = split_enc_dec_input(prompt)
     processor._validate_model_inputs(encoder_input, decoder_input)
+
+
+def _install_tt_spec_min_p_patch() -> None:
+    """Admit min_p on a speculating launch whose model declares ``device_min_p``.
+
+    vLLM's ``SamplingParams._validate_spec_decode`` refuses a min_p above 1e-5
+    (and logit_bias) whenever speculation is configured, because its GPU
+    rejection sampler does not apply min_p. A model declaring ``device_min_p``
+    applies each row's min_p in its device sampler, including on the verify
+    steps it certifies (``spec_ids_are_sampled``), and the runner hands the
+    per-row value over in ``TTSamplingParams`` (``TTMinPSamplingParams``).
+
+    For a request reaching an engine whose model declares it and whose
+    speculative plan serves only ``argmax_ids`` (the engine's VllmConfig is
+    bound in ``_tt_request_vllm_config`` by ``process_inputs_tt`` and
+    ``_eager_request_validation``), only the min_p half of that check is
+    lifted: vLLM's own check still runs, on a shallow copy without min_p, so it
+    still refuses logit_bias. Every other engine, and a call outside a request,
+    runs the original unchanged.
+
+    TODO: remove once vLLM lets a platform admit min_p under speculation.
+    """
+    from vllm.sampling_params import SamplingParams
+
+    original = SamplingParams._validate_spec_decode
+    if getattr(original, "_tt_device_min_p", False):
+        return
+
+    @wraps(original)
+    def _validate_spec_decode(self, speculative_config):
+        vllm_config = _tt_request_vllm_config.get()
+        if (
+            speculative_config is None
+            or vllm_config is None
+            or not get_tt_device_min_p(vllm_config)
+            or self.min_p <= 0.0
+        ):
+            return original(self, speculative_config)
+        # A launch whose plan serves ``logits`` rejection-samples verify rows on
+        # the host (``spec_accept``), which applies no min_p: refused as before.
+        spec_plan = get_tt_spec_plan(vllm_config)
+        if spec_plan is None or ACCEPT_MODE_LOGITS in spec_plan.accept_modes:
+            return original(self, speculative_config)
+        # A shallow copy without min_p: the caller's params stay untouched.
+        probe = copy.copy(self)
+        probe.min_p = 0.0
+        return original(probe, speculative_config)
+
+    _validate_spec_decode._tt_device_min_p = True  # type: ignore[attr-defined]
+    SamplingParams._validate_spec_decode = _validate_spec_decode
 
 
 def _install_tt_eager_request_validation_patch() -> None:
@@ -2428,6 +2487,33 @@ class TTPlatform(Platform):
             vllm_config,
             supports_device_grammar,
         )
+        # ``device_min_p``: the device sampler applies each row's min_p, so
+        # min_p neither routes a row to host sampling nor, on a speculating
+        # launch, refuses the request (``_install_tt_spec_min_p_patch``).
+        device_min_p = (
+            model_capabilities.get("device_min_p", False)
+            if model_capabilities
+            else False
+        )
+        if not isinstance(device_min_p, bool):
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "must declare model_capabilities['device_min_p'] "
+                f"as a boolean, got {device_min_p!r}"
+            )
+        if device_min_p and not supports_sample_on_device:
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "declares model_capabilities['device_min_p']=True "
+                "without model_capabilities['supports_sample_on_device']=True"
+            )
+        if device_min_p and is_block_output_model:
+            raise ValueError(
+                f"Model {model_class.__module__}.{model_class.__name__} "
+                "declares model_capabilities['device_min_p']=True, but "
+                "block-output models own their sampler and ignore min_p"
+            )
+        store_tt_device_min_p(vllm_config, device_min_p)
         if is_diffusion_gemma and not is_block_output_model:
             raise ValueError(
                 "DiffusionGemma must declare output_tokens_per_step > 1 "
@@ -2659,6 +2745,7 @@ class TTPlatform(Platform):
 
         _install_tt_input_processor_patch()
         _install_tt_eager_request_validation_patch()
+        _install_tt_spec_min_p_patch()
         _install_tt_dp_prefix_cache_routing_patch()
         if is_block_output_model:
             _install_block_output_streaming_input_patch()
@@ -2972,9 +3059,10 @@ class TTPlatform(Platform):
           still do.
 
         vLLM itself refuses logit_bias, and a min_p above 1e-5, on a
-        speculating launch before this runs. Refused per request rather than at
-        config time because a launch may mix requests that speculate with
-        requests that cannot.
+        speculating launch before this runs (min_p is admitted when the model
+        declares ``device_min_p``: ``_install_tt_spec_min_p_patch``). Refused
+        per request rather than at config time because a launch may mix
+        requests that speculate with requests that cannot.
         """
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingType

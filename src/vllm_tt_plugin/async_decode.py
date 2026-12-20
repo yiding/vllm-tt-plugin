@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -16,7 +16,11 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOu
 from vllm_tt_plugin.early_next_pass import EarlyNextPassGate
 from vllm_tt_plugin.input_batch import SEED_NONE_SENTINEL
 from vllm_tt_plugin.logger import init_tt_logger
-from vllm_tt_plugin.model_input import TTCompactedHostLogits
+from vllm_tt_plugin.model_input import (
+    TTCompactedHostLogits,
+    declares_device_min_p,
+    model_sampling_fields,
+)
 from vllm_tt_plugin.scheduler import (
     get_tt_forced_reset_discard_counts,
     scheduler_output_has_prefill_work,
@@ -667,7 +671,11 @@ class TTAsyncDecodeController:
         # bypass the slower path that preserves per-token logprob metadata.
         if max_num_logprobs is not None:
             return False
-        if input_batch.sampling.has_active_logitsprocs():
+        if (
+            input_batch.sampling.has_active_logitsprocs(ignore_min_p=True)
+            if declares_device_min_p(runner.model)
+            else input_batch.sampling.has_active_logitsprocs()
+        ):
             return False
         if runner.model_config.logits_processors:
             return False
@@ -1496,19 +1504,14 @@ class TTAsyncDecodeController:
                 int(model_input.input_tokens.shape[-1]),
             )
         if perform_device_sampling:
-            sampling_param_dict = {
-                field.name: (
-                    getattr(sampling_params, field.name).tolist()
-                    if getattr(sampling_params, field.name) is not None
-                    else None
-                )
-                for field in fields(sampling_params)
-            }
+            sampling_cls, sampling_param_dict = model_sampling_fields(
+                sampling_params, declares_device_min_p(runner.model)
+            )
             sampling_param_dict["seed"] = [
                 None if s == SEED_NONE_SENTINEL else s
                 for s in sampling_param_dict["seed"]
             ]
-            device_sampling_params = type(sampling_params)(**sampling_param_dict)
+            device_sampling_params = sampling_cls(**sampling_param_dict)
             if deferred_device_sampling:
                 kwargs["defer_device_sampling"] = True
             else:
