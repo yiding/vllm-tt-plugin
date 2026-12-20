@@ -685,6 +685,25 @@ def _register_kolibri1_hf_config() -> None:
     AutoConfig.register("kolibri1", Kolibri1Config, exist_ok=True)
 
 
+def _register_nemochonk_hf_config() -> None:
+    """Make ``model_type: nemochonk`` loadable by ``AutoConfig``.
+
+    NemoChonk checkpoints ship a Mistral ``params.json``, which the pinned
+    vLLM's ``adapt_config_dict`` refuses ("Only NO_SCALES and TENSOR (default)
+    are supported for qscheme_act"), and Transformers has no config class for
+    the family. The TT launch serves an HF-format ``config.json`` written from
+    ``params.json`` by the tt-metal model; a plain ``PretrainedConfig`` is
+    enough, as for kolibri1: every field vLLM and the TT adapter read comes
+    verbatim from that config.json.
+    """
+    from transformers import AutoConfig, PretrainedConfig
+
+    class NemoChonkConfig(PretrainedConfig):
+        model_type = "nemochonk"
+
+    AutoConfig.register("nemochonk", NemoChonkConfig, exist_ok=True)
+
+
 def _register_qwen4_moe_hf_configs() -> None:
     """Make ``model_type: qwen4_moe`` (and its text / vision parts) loadable by
     ``AutoConfig``.
@@ -1805,6 +1824,10 @@ def register_tt_models(register_test_models=False) -> None:
     # here, in the same processes, for the same types.
     _register_qwen4_moe_hf_configs()
     _install_tt_mtp_model_type_patch()
+
+    # ``model_type: nemochonk``: no config class in the pinned Transformers,
+    # registered in every process like kolibri1 and qwen4_moe above.
+    _register_nemochonk_hf_config()
 
     # DiffusionGemma registers above the builtin-map switch: one complete
     # 256-token canvas per model step. Upstream owns the bare
