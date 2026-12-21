@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
@@ -33,6 +33,11 @@ from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import mamba_attention_block_size
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHODS
 from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
+from vllm_tt_plugin.structured_output import (
+    TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR,
+    get_tt_unconstrained_structured_req_ids,
+    unconstrained_structured_request_ids,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -102,6 +107,7 @@ TT_SCHEDULER_OUTPUT_FIELDS = (
     _TT_OUTPUT_FRAME_REQ_IDS_ATTR,
     _TT_BLOCK_STEP_DECISIONS_ATTR,
     _TT_STEP_STATE_ATTR,
+    TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR,
 )
 
 
@@ -1477,6 +1483,35 @@ class TTScheduler(AsyncScheduler):
         num_running, num_waiting = super().get_request_counts()
         return num_running + getattr(self, "_hidden_decodes", 0), num_waiting
 
+    def get_grammar_bitmask(
+        self, scheduler_output: SchedulerOutput
+    ) -> GrammarOutput | None:
+        """vLLM's bitmask over the requests a grammar constrains this step.
+
+        A request reported unconstrained (``_update_after_schedule``) would only
+        own all-ones rows, and its step may sample on the device, which takes no
+        bitmask.
+        """
+        unconstrained = get_tt_unconstrained_structured_req_ids(scheduler_output)
+        if not unconstrained or not scheduler_output.has_structured_output_requests:
+            return super().get_grammar_bitmask(scheduler_output)
+        structured_output_request_ids = [
+            req_id
+            for req_id in scheduler_output.num_scheduled_tokens
+            if req_id not in unconstrained
+            and (req := self.requests.get(req_id))
+            and req.use_structured_output
+            and not req.is_prefill_chunk
+        ]
+        if not structured_output_request_ids:
+            return None
+        bitmask = self.structured_output_manager.grammar_bitmask(
+            self.requests,
+            structured_output_request_ids,
+            scheduler_output.scheduled_spec_decode_tokens,
+        )
+        return GrammarOutput(structured_output_request_ids, bitmask)
+
     def _schedule_decode_only(self) -> SchedulerOutput:
         """Schedule only running decode requests.
 
@@ -1672,6 +1707,22 @@ class TTScheduler(AsyncScheduler):
             # that reservation and verifies the proposal the runner holds.
             for req_id in scheduler_output.num_scheduled_tokens:
                 self.requests[req_id].spec_token_ids = []
+        if (
+            scheduler_output.has_structured_output_requests
+            and not self.scheduler_config.async_scheduling
+        ):
+            # Asynchronously the committed output lags the step being scheduled
+            # and the drafts are placeholders, so nothing is attached and every
+            # structured row keeps its mask.
+            unconstrained = unconstrained_structured_request_ids(
+                self.structured_output_manager, self.requests, scheduler_output
+            )
+            if unconstrained:
+                set_tt_scheduler_output_field(
+                    scheduler_output,
+                    TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR,
+                    unconstrained,
+                )
         if not self._is_block_output_model:
             return
         extra_placeholders = (

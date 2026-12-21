@@ -22,7 +22,9 @@ import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
 from vllm_tt_plugin.input_batch import InputBatch
 from vllm_tt_plugin.model_runner import TTModelRunner, _SyncForward
+from vllm_tt_plugin.scheduler import set_tt_scheduler_output_field
 from vllm_tt_plugin.spec_decode import VerifyOutput
+from vllm_tt_plugin.structured_output import TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR
 
 from .sampled_target import (
     SAMPLED_VOCAB_SIZE,
@@ -129,7 +131,14 @@ def _add_request(runner, req_id: str, params: SamplingParams, first_token: int =
     runner.input_batch.add_request(request)
 
 
-def _build(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
+def _build(
+    runner,
+    *req_ids: str,
+    drafts: dict[str, list[int]] | None = None,
+    unconstrained: frozenset[str] = frozenset(),
+):
+    """``unconstrained``: the structured requests ``TTScheduler`` reports as still
+    reasoning on this step."""
     for req_id in req_ids:
         row = runner.input_batch.req_id_to_index[req_id]
         runner.input_batch.num_computed_tokens_cpu[row] = runner.input_batch.num_tokens[
@@ -151,6 +160,10 @@ def _build(runner, *req_ids: str, drafts: dict[str, list[int]] | None = None):
         ],
         num_output_tokens=[0 for _ in req_ids],
     )
+    if unconstrained:
+        set_tt_scheduler_output_field(
+            scheduler_output, TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR, unconstrained
+        )
     return TTModelRunner._prepare_model_inputs(runner, scheduler_output, None)
 
 

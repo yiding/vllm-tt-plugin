@@ -3,6 +3,7 @@
 """The TT fields on ``SchedulerOutput`` and the output-frame release hook."""
 
 from dataclasses import fields
+from types import SimpleNamespace
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -38,11 +39,26 @@ def _lane_step():
     return _make_coordinator([FakeLane(running=1), FakeLane()]).schedule()
 
 
+def _reasoning_step():
+    """A structured request whose grammar has not started constrains nothing."""
+    scheduler = _scheduler(output_width=1)
+    request = _request(8)
+    request.structured_output_request = SimpleNamespace(is_grammar_ready=True)
+    scheduler.structured_output_manager = SimpleNamespace(
+        _get_constraint_start=lambda request, drafts: len(drafts) + 1
+    )
+    scheduler.add_request(request)
+    return scheduler.schedule()
+
+
+STEPS = [_block_step, _forced_reset_step, _lane_step, _reasoning_step]
+
+
 def _tt_fields(scheduler_output):
     return {name for name in vars(scheduler_output) if name.startswith("_tt_")}
 
 
-@pytest.mark.parametrize("step", [_block_step, _forced_reset_step, _lane_step])
+@pytest.mark.parametrize("step", STEPS)
 def test_the_tt_fields_a_step_sets_survive_a_rebuild_from_dataclass_fields(step):
     scheduler_output = step()
     attached = _tt_fields(scheduler_output)
@@ -64,9 +80,7 @@ def test_the_tt_fields_a_step_sets_survive_a_rebuild_from_dataclass_fields(step)
 
 
 def test_the_inventory_covers_every_tt_field_a_step_sets():
-    seen = set().union(
-        *(_tt_fields(step()) for step in (_block_step, _forced_reset_step, _lane_step))
-    )
+    seen = set().union(*(_tt_fields(step()) for step in STEPS))
 
     assert seen == set(TT_SCHEDULER_OUTPUT_FIELDS)
 

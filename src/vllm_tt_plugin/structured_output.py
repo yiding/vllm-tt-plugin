@@ -11,22 +11,79 @@ import torch
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import Request
+    from vllm.v1.structured_output import StructuredOutputManager
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
+
+
+# Attached to a ``SchedulerOutput`` by ``TTScheduler``: the scheduled requests that
+# carry structured-output parameters but whose grammar constrains no token this
+# step can commit (``unconstrained_structured_request_ids``).
+TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR = "_tt_unconstrained_structured_req_ids"
+
+
+def get_tt_unconstrained_structured_req_ids(
+    scheduler_output: SchedulerOutput,
+) -> frozenset[str]:
+    """The step's structured requests to run as if they had no grammar.
+
+    Empty when the scheduler attached nothing, which is the conservative answer:
+    every structured request is then masked on the host.
+    """
+    return getattr(
+        scheduler_output, TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR, frozenset()
+    )
+
+
+def unconstrained_structured_request_ids(
+    manager: StructuredOutputManager,
+    requests: Mapping[str, Request],
+    scheduler_output: SchedulerOutput,
+) -> frozenset[str]:
+    """Scheduled structured requests no token of this step can be constrained for.
+
+    A reasoning model's grammar starts after the end-of-reasoning marker. vLLM's
+    ``_get_constraint_start`` answers ``len(drafts) + 1`` when no token stays
+    constrained after every scheduled draft is accepted: neither the committed
+    output nor a draft ends the reasoning. The one token of the step that can end
+    it is then the last one it commits, which nothing follows, so no constrained
+    token is sampled without its mask. The next step sees the marker in the
+    committed output and is masked.
+
+    Valid only when the scheduler holds the drafts the step verifies. A row with a
+    placeholder draft is never reported, and the caller must not ask on an
+    asynchronous launch, whose committed output lags the step.
+    """
+    unconstrained = set()
+    for req_id in scheduler_output.num_scheduled_tokens:
+        request = requests.get(req_id)
+        if request is None or not request.use_structured_output:
+            continue
+        drafts = scheduler_output.scheduled_spec_decode_tokens.get(req_id) or []
+        if any(token < 0 for token in drafts):
+            continue
+        if manager._get_constraint_start(request, drafts) > len(drafts):
+            unconstrained.add(req_id)
+    return frozenset(unconstrained)
 
 
 def scheduled_structured_output_request_ids(
     requests: Mapping[str, CachedRequestState],
     scheduler_output: SchedulerOutput,
 ) -> frozenset[str]:
-    """Scheduled requests carrying structured-output parameters.
+    """Scheduled requests whose tokens a structured-output grammar constrains.
 
+    A request the scheduler reported as unconstrained this step (still reasoning,
+    ``unconstrained_structured_request_ids``) is not one of them.
     Decode callers require rows for all returned IDs. Prefill callers can
     exclude intermediate chunks, which must not sample a token.
     """
+    unconstrained = get_tt_unconstrained_structured_req_ids(scheduler_output)
     return frozenset(
         req_id
         for req_id in scheduler_output.num_scheduled_tokens
-        if (req := requests.get(req_id)) is not None
+        if req_id not in unconstrained
+        and (req := requests.get(req_id)) is not None
         and req.sampling_params is not None
         and req.sampling_params.structured_outputs is not None
     )
@@ -36,7 +93,7 @@ def has_scheduled_structured_outputs(
     requests: Mapping[str, CachedRequestState],
     scheduler_output: SchedulerOutput,
 ) -> bool:
-    """Whether a request scheduled this step carries structured parameters."""
+    """Whether a grammar constrains a request scheduled this step."""
     return bool(scheduled_structured_output_request_ids(requests, scheduler_output))
 
 
@@ -47,7 +104,8 @@ def has_structured_outputs(
 ) -> bool:
     """True if any request scheduled this step constrains its tokens via
     structured outputs: a grammar bitmask, pending structured tokens, or a
-    scheduled request carrying ``structured_outputs`` sampling params."""
+    scheduled request carrying ``structured_outputs`` sampling params that the
+    scheduler did not report as unconstrained."""
     if bitmask is not None or scheduler_output.pending_structured_output_tokens:
         return True
     return has_scheduled_structured_outputs(requests, scheduler_output)

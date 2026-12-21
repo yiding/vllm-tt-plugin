@@ -1125,6 +1125,26 @@ bitmask filled from placeholders and only row 0 is the grammar:
 `TTModelRunner._grammar_validated_drafts` sets its `num_valid_drafts` to 0 for
 the walk, which then commits one token drawn from column 0.
 
+**A request that is still reasoning.** vLLM constrains no token before the
+end-of-reasoning marker, so a structured request does not need this walk until
+then. On a synchronous launch `TTScheduler._update_after_schedule` attaches to
+the step the structured requests whose grammar constrains no token the step can
+commit (`vllm_tt_plugin.structured_output.unconstrained_structured_request_ids`):
+those for which vLLM's own `StructuredOutputManager._get_constraint_start`,
+given the drafts the step verifies, lies past the committed output and every one
+of them. The only token of such a step that can be the marker is then the last
+one it commits, which nothing follows. The runner treats those rows as if they
+carried no grammar: they count as certifiable and as device-sampled, prefill
+included, they own no bitmask row, and a step whose rows are all certifiable is
+an `argmax_ids` verify. The first step with the marker in the committed output
+or among the drafts is a `logits` verify again. Nothing is attached where the
+scheduler does not hold the drafts or the committed output of the step:
+asynchronous launches, a row with a placeholder draft, and the merged step of
+lane-DP. Those rows keep the walk above. The early next pass
+(`supports_early_next_pass`, [MODEL_CAPABILITIES.md](MODEL_CAPABILITIES.md)) starts
+a verify before the host has seen the previous one's tokens, so its gate refuses
+any step with a structured request, reasoning or not.
+
 **Live rows only.** The walk samples the live rows. A padding row commits its
 column 0 argmax with a count of 1, as the greedy walk gives it, because the
 drafter is called with every row; no request reads it.

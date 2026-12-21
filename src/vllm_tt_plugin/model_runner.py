@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -105,6 +105,7 @@ from vllm_tt_plugin.spec_decode import (
 from vllm_tt_plugin.stage_outputs import TTStageFrame, set_tt_stage_outputs
 from vllm_tt_plugin.structured_output import (
     capture_structured_decode_request_ids,
+    get_tt_unconstrained_structured_req_ids,
     has_structured_outputs,
     reorder_grammar_bitmask_for_tt_batch,
     scheduled_structured_output_request_ids,
@@ -1727,7 +1728,10 @@ class TTModelRunner:
         return self._request_is_argmax_certifiable(req_id, device_sampled)
 
     def _spec_mode_for_step(
-        self, row_req_ids: list[str], device_sampled: bool = False
+        self,
+        row_req_ids: list[str],
+        device_sampled: bool = False,
+        unconstrained: Collection[str] = (),
     ) -> str:
         """The accept mode one verify asks for, from the rows it carries.
 
@@ -1738,6 +1742,8 @@ class TTModelRunner:
         that row would otherwise commit the argmax even with no draft of its
         own. ``device_sampled`` says whether the step samples on the device if
         it is not a ``logits`` verify (``_decode_device_sampled``).
+        ``unconstrained`` names the structured requests whose grammar constrains
+        no token of this step (``unconstrained_structured_request_ids``).
         """
         modes = getattr(self, "_spec_accept_modes", ()) or (ACCEPT_MODE_ARGMAX_IDS,)
         if ACCEPT_MODE_LOGITS not in modes:
@@ -1745,7 +1751,9 @@ class TTModelRunner:
         if ACCEPT_MODE_ARGMAX_IDS not in modes:
             return ACCEPT_MODE_LOGITS
         if all(
-            self._request_is_argmax_certifiable(req_id, device_sampled)
+            self._request_is_argmax_certifiable(
+                req_id, device_sampled, unconstrained=req_id in unconstrained
+            )
             for req_id in row_req_ids
         ):
             return ACCEPT_MODE_ARGMAX_IDS
@@ -1755,7 +1763,9 @@ class TTModelRunner:
         # Not under device sampling: a random row stays on the logits walk,
         # whose draws are the host's.
         if self._spec_argmax_logprobs() and all(
-            self._request_is_argmax_certifiable(req_id, logprobs_answered=True)
+            self._request_is_argmax_certifiable(
+                req_id, logprobs_answered=True, unconstrained=req_id in unconstrained
+            )
             for req_id in row_req_ids
         ):
             return ACCEPT_MODE_ARGMAX_IDS
@@ -1772,6 +1782,7 @@ class TTModelRunner:
         device_sampled: bool = False,
         *,
         logprobs_answered: bool = False,
+        unconstrained: bool = False,
     ) -> bool:
         """False when this request's sampling cannot be certified by id equality.
 
@@ -1804,7 +1815,8 @@ class TTModelRunner:
         might be, and logprobs need the logits themselves. Admission refuses
         all of these on a launch without ``logits``, so in practice they only
         make ``_spec_mode_for_step`` pick ``logits`` on a launch that serves
-        both modes.
+        both modes. ``unconstrained`` lifts the grammar for one step: the
+        scheduler reported that it constrains no token the step can commit.
         """
         batch = self.input_batch
         draws_ids = bool(device_sampled) and bool(
@@ -1842,7 +1854,7 @@ class TTModelRunner:
             return True
         return not (
             (params.logprobs is not None and not logprobs_answered)
-            or params.structured_outputs is not None
+            or (params.structured_outputs is not None and not unconstrained)
             or bool(params.allowed_token_ids)
             or bool(params.bad_words_token_ids)
             or (
@@ -2470,7 +2482,11 @@ class TTModelRunner:
             live_counts,
             num_live,
         ):
-            spec_mode = self._spec_mode_for_step(row_req_ids, device_sampled)
+            spec_mode = self._spec_mode_for_step(
+                row_req_ids,
+                device_sampled,
+                get_tt_unconstrained_structured_req_ids(scheduler_output),
+            )
             # Uniformly 1+K wide, so a model needs one verify shape rather
             # than two.
             input_tokens, input_positions = self._spec_candidate_block(
