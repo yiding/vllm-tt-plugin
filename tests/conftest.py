@@ -100,6 +100,16 @@ def reset_tt_platform_class_state():
         )
     }
 
+    # The Tekken pieces patch (``_install_tt_mistral_detok_patch``).
+    import vllm.tokenizers.mistral as mistral_tokenizers
+
+    saved_convert_ids_to_tokens = mistral_tokenizers.MistralTokenizer.__dict__[
+        "convert_ids_to_tokens"
+    ]
+    saved_original_convert_ids_to_tokens = mistral_tokenizers.__dict__.get(
+        "_tt_original_convert_ids_to_tokens", unset
+    )
+
     # The mtp draft-config mapping (``_install_tt_mtp_model_type_patch``).
     spec_config = SpeculativeConfig
     saved_spec_config_attrs = {
@@ -109,6 +119,15 @@ def reset_tt_platform_class_state():
 
     yield
 
+    mistral_tokenizers.MistralTokenizer.convert_ids_to_tokens = (
+        saved_convert_ids_to_tokens
+    )
+    if saved_original_convert_ids_to_tokens is unset:
+        mistral_tokenizers.__dict__.pop("_tt_original_convert_ids_to_tokens", None)
+    else:
+        mistral_tokenizers._tt_original_convert_ids_to_tokens = (
+            saved_original_convert_ids_to_tokens
+        )
     for name, value in saved_spec_config_attrs.items():
         if value is unset:
             if name in spec_config.__dict__:

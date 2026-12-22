@@ -1016,6 +1016,75 @@ def _install_tt_harmony_truncation_patch() -> None:
         renderer_registry.cached_tokenizer_from_config = cached_tokenizer_from_config_tt
 
 
+# The upstream ``skip_special_tokens=False`` branch of
+# ``MistralTokenizer.convert_ids_to_tokens`` that
+# ``_install_tt_mistral_detok_patch`` replaces for Tekken tokenizers.
+_MISTRAL_LOSSY_PIECES_BRANCH = (
+    "if not skip_special_tokens:\n"
+    "            return [self.tokenizer.id_to_piece(token_id) for token_id in ids]"
+)
+
+
+def _install_tt_mistral_detok_patch() -> None:
+    """Keep characters split across Tekken tokens when special tokens are kept.
+
+    ``MistralTokenizer.convert_ids_to_tokens`` returns ``id_to_piece`` strings
+    when ``skip_special_tokens`` is False. A Tekken token holding part of a
+    multi-byte UTF-8 character decodes to U+FFFD on its own, so the pieces
+    carry replacement characters and the incremental detokenizer, which calls
+    the method one id at a time, emits them: "◇" (two tokens) comes out as two
+    U+FFFD. The ``skip_special_tokens=True`` branch already switches to byte
+    pieces when any piece contains U+FFFD. ``tekken_convert_ids_to_tokens`` is
+    upstream's helper for that switch: it returns ``id_to_piece`` unchanged
+    when no piece contains U+FFFD, otherwise byte pieces for ordinary tokens
+    and the decoded text of every special token (all kept), which
+    ``convert_tokens_to_string`` reassembles. The False branch for a Tekken
+    tokenizer goes through that helper; every other call returns upstream's
+    result.
+
+    ``skip_special_tokens=False`` comes from clients that send it, and from
+    ``vllm/parser/mistral.py`` for a request with tools and a ``tool_choice``
+    other than "none" when the Mistral grammar path is not taken.
+
+    Applied only while upstream's method still has the documented lossy branch
+    and the helper exists. Otherwise, for example once upstream fixes it, the
+    method is left as it is: an unrecognized shape must not fail a launch.
+
+    TODO: remove this once fixed in vLLM core.
+    """
+    import inspect
+
+    import vllm.tokenizers.mistral as mistral
+
+    if hasattr(mistral, "_tt_original_convert_ids_to_tokens"):
+        return
+    helper = getattr(mistral, "tekken_convert_ids_to_tokens", None)
+    tokenizer_cls = getattr(mistral, "MistralTokenizer", None)
+    original = getattr(tokenizer_cls, "convert_ids_to_tokens", None)
+    if helper is None or original is None:
+        return
+    try:
+        source = inspect.getsource(original)
+        params = list(inspect.signature(original).parameters)
+    except (OSError, TypeError):  # pragma: no cover - source ships
+        return
+    if (
+        params != ["self", "ids", "skip_special_tokens"]
+        or _MISTRAL_LOSSY_PIECES_BRANCH not in source
+    ):
+        return
+
+    mistral._tt_original_convert_ids_to_tokens = original
+
+    @wraps(original)
+    def convert_ids_to_tokens_tt(self, ids, skip_special_tokens=False):
+        if skip_special_tokens or not getattr(self, "is_tekken", False):
+            return original(self, ids, skip_special_tokens=skip_special_tokens)
+        return helper(self.tokenizer, ids)
+
+    tokenizer_cls.convert_ids_to_tokens = convert_ids_to_tokens_tt
+
+
 def _install_tt_async_spec_method_patch() -> None:
     """Let the TT model-owned drafter through upstream's async-scheduling gate.
 
@@ -2023,6 +2092,7 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
+        _install_tt_mistral_detok_patch()
         # Before ``EngineArgs.create_engine_config`` builds the VllmConfig,
         # which is where upstream decides asynchronous scheduling against the
         # speculative method name. This hook is that call's first statement.
@@ -2105,6 +2175,7 @@ class TTPlatform(Platform):
         _install_api_lifespan_gc_patch()
         _install_torch_accelerator_cleanup_patch()
         _install_tt_harmony_truncation_patch()
+        _install_tt_mistral_detok_patch()
         # Too late to change this config's asynchronous setting, which upstream
         # resolved before calling this hook. Installed anyway, for a process
         # that reaches configuration without the CLI path: a second engine, or
