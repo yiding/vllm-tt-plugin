@@ -114,6 +114,7 @@ from vllm_tt_plugin.structured_output import (
     capture_structured_decode_request_ids,
     get_tt_unconstrained_structured_req_ids,
     has_structured_outputs,
+    prefill_announces_a_grammar,
     reorder_grammar_bitmask_for_tt_batch,
     scheduled_structured_output_request_ids,
     spec_grammar_bitmask_for_tt_batch,
@@ -2935,6 +2936,8 @@ class TTModelRunner:
                 sampling_rows=req_indices,
             )
             if has_structured and not has_scheduled_structured:
+                perform_device_sampling = False
+            if prefill_announces_a_grammar(self, row_req_ids):
                 perform_device_sampling = False
         else:
             # The standing decode decision, made once before the block

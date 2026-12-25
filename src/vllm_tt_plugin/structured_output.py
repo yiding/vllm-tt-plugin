@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -86,6 +86,31 @@ def scheduled_structured_output_request_ids(
         and (req := requests.get(req_id)) is not None
         and req.sampling_params is not None
         and req.sampling_params.structured_outputs is not None
+    )
+
+
+def prefill_announces_a_grammar(runner: Any, row_req_ids: Collection[str]) -> bool:
+    """Whether a prefill samples on the host only because a grammar comes later.
+
+    A request that still reasons has no constrained token at its prefill, so its
+    first token could come from the device. The model would then take it for a
+    plain request, whose verify it may answer ahead of vLLM's commit (tokens past
+    a short draft row, kept for the next step). Tokens drawn ahead have met no
+    mask when the reasoning ends inside them. The host prefill is what tells a
+    model that masks its verifies (``supports_device_grammar`` on a speculating
+    launch) that masks may follow (DEVICE_GRAMMAR_CONTRACT.md, section 3a).
+    Every other launch keeps the device prefill.
+    """
+    if not (
+        getattr(runner, "supports_device_grammar", False)
+        and getattr(runner, "_num_speculative_tokens", 0)
+    ):
+        return False
+    return any(
+        (req := runner.requests.get(req_id)) is not None
+        and req.sampling_params is not None
+        and req.sampling_params.structured_outputs is not None
+        for req_id in row_req_ids
     )
 
 

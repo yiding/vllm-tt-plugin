@@ -37,6 +37,7 @@ from vllm_tt_plugin.spec_decode import ACCEPT_MODE_LOGITS
 from vllm_tt_plugin.structured_output import (
     capture_structured_decode_request_ids,
     has_structured_outputs,
+    prefill_announces_a_grammar,
     reorder_grammar_bitmask_for_tt_batch,
     scheduled_structured_output_request_ids,
 )
@@ -1605,6 +1606,8 @@ class TTLaneInputBatch(InputBatch):
             is_decode=False,
             has_structured_outputs=has_structured,
             sampling_rows=rows,
+        ) and not prefill_announces_a_grammar(
+            runner, [lane_batch.req_ids[row] for row in rows]
         )
         if intermediate_prefill_mask.any():
             # Device sampling advances device RNG state for every row it reads,

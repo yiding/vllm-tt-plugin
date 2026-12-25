@@ -218,6 +218,16 @@ section 2, with the rank 2 mask. A request still reasoning, whose grammar
 constrains no token of the step, does not hold the step
 ([SPEC_DECODE_CONTRACT.md, section 4h](SPEC_DECODE_CONTRACT.md)).
 
+**The prefill announces the grammar.** On such a launch the first token of
+every structured request is drawn by vLLM from the prefill's logits
+(`sampling_params=None`), also when the request still has reasoning ahead of it
+and its grammar constrains nothing yet. Its masks can then arrive any number of
+steps later, inside a verify included. The model must be ready for them from
+the first decode on: it may not run ahead of vLLM's commit for such a request
+(keep tokens drawn past a short draft row), because those tokens would have met
+no mask. A request prefilled on the device never gets one, except as the all
+ones row beside a constrained neighbour.
+
 **Admission.** A model serving only `argmax_ids` refuses structured output,
 except on a launch where every step can be masked: `supports_device_grammar`,
 `supports_narrow_decode` in the `SpecPlan`, and synchronous scheduling. When a

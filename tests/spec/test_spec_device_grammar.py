@@ -12,21 +12,27 @@ row (DEVICE_GRAMMAR_CONTRACT.md section 3a). ``MaskedTarget`` does that over
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from collections import Counter
 
 import pytest
 import torch
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
+from vllm_tt_plugin import model_runner
 from vllm_tt_plugin.async_decode import TTAsyncDecodeController
 from vllm_tt_plugin.model_runner import TTModelRunner
+from vllm_tt_plugin.scheduler import set_tt_scheduler_output_field
 from vllm_tt_plugin.spec_decode import (
     ACCEPT_MODE_ARGMAX_IDS,
     ACCEPT_MODE_LOGITS,
     VerifyOutput,
 )
+from vllm_tt_plugin.structured_output import TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR
 
 from . import sampled_sync_harness as harness
 from . import test_spec_sampled_controls_runner as controls
@@ -304,6 +310,88 @@ def test_a_request_still_reasoning_is_not_held():
     _step(runner, "s", drafts={"s": harness._argmax_drafts(runner, "s")})
     assert runner.model.calls[-1][1] is True
     assert "early_next_pass" not in runner.model.kwargs[-1]
+
+
+def _prefill(runner, *req_ids, unconstrained=frozenset()):
+    """The model input of the step that prefills ``req_ids`` (one whole chunk)."""
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = dict.fromkeys(req_ids, harness.PROMPT_LEN)
+    output.total_num_scheduled_tokens = harness.PROMPT_LEN * len(req_ids)
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=list(req_ids),
+        resumed_req_ids=set(),
+        new_token_ids=[[] for _ in req_ids],
+        all_token_ids={},
+        new_block_ids=[None for _ in req_ids],
+        num_computed_tokens=[0 for _ in req_ids],
+        num_output_tokens=[0 for _ in req_ids],
+    )
+    for req_id in req_ids:
+        row = runner.input_batch.req_id_to_index[req_id]
+        runner.input_batch.num_computed_tokens_cpu[row] = 0
+    set_tt_scheduler_output_field(
+        output, TT_UNCONSTRAINED_STRUCTURED_REQ_IDS_ATTR, frozenset(unconstrained)
+    )
+    model_input = TTModelRunner._prepare_model_inputs(runner, output, None)
+    assert model_input.prompt_lens is not None
+    return model_input
+
+
+@pytest.mark.parametrize("neighbour", [None, "first", "last"])
+def test_the_prefill_of_a_request_still_reasoning_announces_its_grammar(neighbour):
+    """nc95, 2026-12-25: a ``choice`` request thinks first, so its prefill had no
+    constrained token and was sampled on the device. The model took it for a
+    plain request and refused the mask that came after the thinking, which
+    stopped the engine for both streams."""
+    runner = _runner()
+    names = {None: ["s"], "first": ["p", "s"], "last": ["s", "p"]}[neighbour]
+    for name in names:
+        harness._add_request(runner, name, SAMPLED if name == "s" else harness.GREEDY)
+    model_input = _prefill(runner, *names, unconstrained={"s"})
+    assert not model_input.perform_device_sampling
+    # nothing is masked and no mask is asked for: the scheduler fills none
+    assert not model_input.structured_output_req_ids
+    assert model_input.grammar_bitmask == [None]
+
+
+@pytest.mark.parametrize("case", ["plain", "no speculation", "no device masks"])
+def test_the_other_prefills_keep_the_device_sampler(case):
+    """Only a speculating launch whose device takes masks reads the prefill as the
+    announcement; a reasoning request elsewhere keeps the full-speed one."""
+    runner = _runner(
+        k=0 if case == "no speculation" else harness.DRAFT_LEN,
+        grammar=case != "no device masks",
+    )
+    params = harness.GREEDY if case == "plain" else SAMPLED
+    harness._add_request(runner, "s", params)
+    free = set() if case == "plain" else {"s"}
+    assert _prefill(runner, "s", unconstrained=free).perform_device_sampling
+
+
+@pytest.mark.parametrize("neighbour", [False, True])
+@pytest.mark.parametrize("free", [False, True])
+def test_a_launch_without_device_masks_builds_the_same_prefill(
+    monkeypatch, neighbour, free
+):
+    """Field by field what the runner built before the announcement existed."""
+
+    def built():
+        runner = _runner(grammar=False)
+        names = ["s", "p"] if neighbour else ["s"]
+        for name in names:
+            harness._add_request(
+                runner, name, SAMPLED if name == "s" else harness.GREEDY
+            )
+        return _prefill(runner, *names, unconstrained={"s"} if free else set())
+
+    after = built()
+    monkeypatch.setattr(model_runner, "prefill_announces_a_grammar", lambda *_: False)
+    before = built()
+    assert after.perform_device_sampling is free
+    for field in dataclasses.fields(before):
+        values = [repr(getattr(built, field.name)) for built in (after, before)]
+        after_text, before_text = (re.sub(r" at 0x[0-9a-f]+", "", v) for v in values)
+        assert after_text == before_text, field.name
 
 
 def test_the_proposal_after_a_held_verify_gets_its_hidden_handle():

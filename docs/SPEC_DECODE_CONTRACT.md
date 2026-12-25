@@ -1142,7 +1142,9 @@ given the drafts the step verifies, lies past the committed output and every one
 of them. The only token of such a step that can be the marker is then the last
 one it commits, which nothing follows. The runner treats those rows as if they
 carried no grammar: they count as certifiable and as device-sampled, prefill
-included, they own no bitmask row, and a step whose rows are all certifiable is
+included (except on a launch whose device masks its verifies, where the prefill
+announces the grammar: [DEVICE_GRAMMAR_CONTRACT.md, section
+3a](DEVICE_GRAMMAR_CONTRACT.md)), they own no bitmask row, and a step whose rows are all certifiable is
 an `argmax_ids` verify. The first step with the marker in the committed output
 or among the drafts is a `logits` verify again. Nothing is attached where the
 scheduler does not hold the drafts or the committed output of the step:
