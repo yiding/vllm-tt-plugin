@@ -28,6 +28,7 @@ from vllm_tt_plugin.config import (
     get_tt_output_tokens_per_step,
     get_tt_seeded_sampling_policy,
     get_tt_spec_plan,
+    get_tt_supports_device_grammar,
     is_tt_adaptive_block_output_model,
     is_tt_block_output_model,
     require_tt_output_tokens_per_step,
@@ -3129,6 +3130,13 @@ class TTPlatform(Platform):
           (SPEC_DECODE_CONTRACT.md, section 4d rule 2); a penalty or logprobs
           still do.
 
+        One exception to the first refusal: a synchronous launch whose model
+        declares ``supports_device_grammar`` and serves the narrow decode
+        applies a grammar on every step, so it serves structured output. A
+        device-sampled step masks in the device sampler (a verify only when
+        the model also declares ``spec_ids_are_sampled``), and any other step
+        is the ordinary decode, masked on the host.
+
         vLLM itself refuses logit_bias, and a min_p above 1e-5, on a
         speculating launch before this runs (min_p is admitted when the model
         declares ``device_min_p``: ``_install_tt_spec_min_p_patch``). Refused
@@ -3154,7 +3162,15 @@ class TTPlatform(Platform):
         # speculate in logits mode, or decode without speculation. ``sampled``
         # below covers a launch that has neither.
         if not serves_logits:
-            if getattr(params, "structured_outputs", None) is not None:
+            serves_grammar = (
+                spec_plan.supports_narrow_decode
+                and get_tt_supports_device_grammar(vllm_config)
+                and not vllm_config.scheduler_config.async_scheduling
+            )
+            if (
+                getattr(params, "structured_outputs", None) is not None
+                and not serves_grammar
+            ):
                 unsupported.append("structured_outputs")
             if params.bad_words:
                 unsupported.append("bad_words")

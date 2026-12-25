@@ -1847,7 +1847,11 @@ class TTModelRunner:
         all of these on a launch without ``logits``, so in practice they only
         make ``_spec_mode_for_step`` pick ``logits`` on a launch that serves
         both modes. ``unconstrained`` lifts the grammar for one step: the
-        scheduler reported that it constrains no token the step can commit.
+        scheduler reported that it constrains no token the step can commit. A
+        model declaring both ``spec_ids_are_sampled`` and
+        ``supports_device_grammar`` lifts it on every device-sampled step of a
+        synchronous launch: its verify is held until vLLM's masks arrive and
+        draws each column under its own mask.
         """
         batch = self.input_batch
         draws_ids = bool(device_sampled) and bool(
@@ -1883,6 +1887,16 @@ class TTModelRunner:
         params = getattr(req_state, "sampling_params", None)
         if params is None:
             return True
+        # A model that also masks its device sampler (``supports_device_grammar``)
+        # draws a held verify's ids under the grammar row of each column, so
+        # under ``draws_ids`` a grammar stops withholding as well. Synchronous
+        # scheduling only: an asynchronous launch builds its masks from
+        # placeholder drafts.
+        unconstrained = unconstrained or (
+            draws_ids
+            and bool(getattr(self, "supports_device_grammar", False))
+            and not getattr(self, "async_decode_scheduling", False)
+        )
         return not (
             (params.logprobs is not None and not logprobs_answered)
             or (params.structured_outputs is not None and not unconstrained)
@@ -4284,7 +4298,9 @@ class TTModelRunner:
             ),
         )
         if fwd.model_input.spec_mode is not None:
-            return self._finish_spec_decode(fwd)
+            return self._finish_spec_decode(
+                TTModelRunner._complete_deferred_forward(self, fwd)
+            )
 
         sampled_token_ids_per_dp, logprobs_per_dp = self._sample_sync_forward(fwd)
         sampled_token_ids = sampled_token_ids_per_dp[0]
@@ -4675,27 +4691,47 @@ class TTModelRunner:
             spec_hidden=spec_hidden,
         )
 
+    def _complete_deferred_forward(self, fwd: _SyncForward) -> _SyncForward:
+        """Sample a forward held for its grammar masks; any other is unchanged.
+
+        A held verify also gets the ``VerifyOutput`` its submission could not
+        carry, so the speculative tail reads it as after an immediate verify.
+        """
+        if not getattr(fwd.model_input, "defer_device_sampling", False):
+            return fwd
+        if fwd.decode_submission is None:
+            raise RuntimeError("deferred decode is missing its device submission")
+        finalized = self.async_decode.complete_deferred_device_sampling(
+            fwd.decode_submission,
+            fwd.model_input,
+        )
+        verify = getattr(finalized, "verify_output", None)
+        if verify is not None:
+            fwd = replace(
+                fwd,
+                spec_hidden=verify.hidden,
+                decode_submission=replace(
+                    fwd.decode_submission,
+                    spec_hidden=verify.hidden,
+                    verify_output=verify,
+                ),
+            )
+        return replace(
+            fwd,
+            tt_out=finalized.tt_out,
+            tt_log_probs=finalized.tt_log_probs,
+            model_input=replace(
+                fwd.model_input,
+                grammar_bitmask=[None],
+                defer_device_sampling=False,
+            ),
+        )
+
     def _sample_sync_forward(
         self, fwd: _SyncForward
     ) -> tuple[list[torch.Tensor], list[LogprobsTensors | None]]:
         """Sample a forward produced by ``_forward_with_model_input``."""
-        if getattr(fwd.model_input, "defer_device_sampling", False):
-            if fwd.decode_submission is None:
-                raise RuntimeError("deferred decode is missing its device submission")
-            finalized = self.async_decode.complete_deferred_device_sampling(
-                fwd.decode_submission,
-                fwd.model_input,
-            )
-            fwd = replace(
-                fwd,
-                tt_out=finalized.tt_out,
-                tt_log_probs=finalized.tt_log_probs,
-                model_input=replace(
-                    fwd.model_input,
-                    grammar_bitmask=[None],
-                    defer_device_sampling=False,
-                ),
-            )
+        fwd = TTModelRunner._complete_deferred_forward(self, fwd)
         return self._get_output_tokens(
             tt_out=fwd.tt_out,
             tt_log_probs=fwd.tt_log_probs,

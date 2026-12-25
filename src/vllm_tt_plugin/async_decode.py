@@ -133,6 +133,9 @@ class TTFinalizedDecode:
 
     tt_out: torch.Tensor | TTCompactedHostLogits
     tt_log_probs: torch.Tensor | None
+    # What a deferred verify's sampling returned, for the accept walk's logprobs
+    # and the drafter's hidden handle. ``None`` on every other decode.
+    verify_output: VerifyOutput | None = None
 
 
 def _is_host_decode_output(tt_out: Any) -> bool:
@@ -1491,6 +1494,7 @@ class TTAsyncDecodeController:
             kwargs["spec_predecessor"] = spec_predecessor
         elif (
             model_input.spec_mode == ACCEPT_MODE_ARGMAX_IDS
+            and not deferred_device_sampling
             and getattr(model_input, "row_req_ids", None)
             and getattr(runner.model, "model_capabilities", {}).get(
                 "supports_early_next_pass", False
@@ -1581,7 +1585,20 @@ class TTAsyncDecodeController:
         spec_hidden = None
         verify_output = None
         requested_spec_mode = kwargs.get("spec_mode")
-        if requested_spec_mode is not None:
+        if requested_spec_mode is not None and deferred_device_sampling:
+            # The model holds the verify until the grammar masks arrive and
+            # returns an opaque payload; ``complete_deferred_device_sampling``
+            # unwraps the ``VerifyOutput``. An answer already here would be
+            # one drawn without the masks.
+            if isinstance(tt_out, VerifyOutput):
+                raise TypeError(
+                    f"TT model {type(runner.model).__name__} answered a "
+                    "speculative verify sent with defer_device_sampling=True "
+                    "at submission; it must return a payload and answer from "
+                    "sample_deferred_decode(), which receives the grammar "
+                    "masks"
+                )
+        elif requested_spec_mode is not None:
             # A verify returns its mode's tensor inside a VerifyOutput, which
             # the read path below and every consumer above expect as a plain
             # host tensor. Unwrapped here, at the one boundary the model
@@ -1697,6 +1714,11 @@ class TTAsyncDecodeController:
 
         A step with no structured request left, such as when every one finished
         in flight, samples without a bitmask.
+
+        A speculative verify held by ``defer_device_sampling`` completes here
+        too: the bitmask is ``[B, 1+K, W]``, row ``[b, j]`` being the grammar
+        after the first ``j`` drafts of row ``b``, and the model returns the
+        ``VerifyOutput`` its immediate verify would have returned.
         """
 
         def fail_deferred() -> None:
@@ -1740,6 +1762,13 @@ class TTAsyncDecodeController:
                 sampling_params=submission.device_sampling_params,
                 grammar_bitmask=grammar_bitmask,
             )
+            verify_output = None
+            spec_mode = getattr(model_input, "spec_mode", None)
+            if spec_mode is not None:
+                verify_output = sampled
+                sampled = _verify_output_tensor(
+                    sampled, type(self.runner.model).__name__, spec_mode
+                )
             completed_submission = replace(
                 submission,
                 tt_out=sampled,
@@ -1749,6 +1778,8 @@ class TTAsyncDecodeController:
             finalized = self.finalize_decode(completed_submission)
             if finalized is None:
                 raise RuntimeError("deferred device sampling produced no output")
+            if verify_output is not None:
+                finalized = replace(finalized, verify_output=verify_output)
         except Exception:
             fail_deferred()
             raise

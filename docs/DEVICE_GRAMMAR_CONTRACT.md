@@ -28,7 +28,7 @@ may instead be rejected, and failures after deferred submission are terminal.
 | --- | --- |
 | Plugin | Merged in tenstorrent/vllm-tt-plugin#123. |
 | tt-metal reference implementation | Merged in tenstorrent/tt-metal#55892: tt_transformers `LlamaForCausalLM`, `QwenForCausalLM`, `MistralForCausalLM`. |
-| Scope | Decode only, one sampler per data-parallel replica, no logprobs. |
+| Scope | Decode only, one sampler per data-parallel replica, no logprobs. Speculative verifies on a synchronous launch whose model also declares `spec_ids_are_sampled` (section 3a). |
 | Follow-up work | tenstorrent/tt-metal#60370. |
 
 Without this contract, structured-output requests keep vLLM's host sampling
@@ -165,7 +165,7 @@ entry points cannot be mixed.
 
 | Property | Requirement |
 | --- | --- |
-| Type | `torch.int32` on host, rank 2. |
+| Type | `torch.int32` on host, rank 2; rank 3 for a speculative verify (section 3a). |
 | Shape | `[rows, ceil(vocab_size / 32)]`, where `vocab_size` is vLLM's `model_config.get_vocab_size()`. It must equal the sampler's vocabulary size. |
 | Bits | Word `w`, bit `j` (LSB first) allows token `32 * w + j`. This is vLLM's and xgrammar's packing. Bits at or above `vocab_size` are ignored. |
 | Rows | Row `r` is decode row `r`, in the same order as `sampling_params` and the post-remap device rows. Rows without a structured request are `-1` (all allowed). |
@@ -177,6 +177,54 @@ entry points cannot be mixed.
 Apply the mask after penalties and before temperature, top-k, top-p and
 argmax. Disallowed logits become `-inf`. Padded vocabulary entries beyond
 `vocab_size` must stay excluded.
+
+### 3a. A speculative verify
+
+Applies only when the model declares `supports_spec_decode` and
+`spec_ids_are_sampled` beside `supports_device_grammar`, and the launch
+schedules synchronously. No further key or option turns it on. A model that
+does not speculate never sees any of this.
+
+A step of such a launch with a constrained request in it that carries drafts
+is an `argmax_ids` verify, held for its masks like an ordinary decode:
+
+1. `decode_forward(..., spec_mode="argmax_ids", num_valid_drafts=...,
+   accepted_counts=..., defer_device_sampling=True)` gets the `[B, 1+K]`
+   candidate block and no `sampling_params`. It returns the opaque payload,
+   never a `VerifyOutput`: an answer at this point would have been drawn
+   without the masks, and the plugin raises on it. It is not given
+   `early_next_pass`, because the next step's masks do not exist yet.
+2. `sample_deferred_decode(payload, sampling_params=...,
+   grammar_bitmask=...)` returns the `VerifyOutput` the immediate verify would
+   have returned, its `hidden` handle included.
+
+The mask of a verify is `[rows, 1 + K, ceil(vocab_size / 32)]`:
+
+| Entry | Meaning |
+| --- | --- |
+| `[b, j]`, `j` up to the row's scheduled drafts | The grammar after the committed output and the first `j` drafts of row `b`. It masks the draw at candidate column `j`, which draft `j` must match; the last of them masks the bonus. |
+| `[b, j]` past the row's scheduled drafts | All ones. The grammar there is unknown, not free: the model must not commit a token from such a column. The id walk reads none, because `num_valid_drafts` stops it. |
+| A row with no constrained request, a padding row | All ones. |
+
+vLLM trims a request's drafts to the prefix its grammar accepts before it
+schedules them, so a scheduled draft is always allowed by its own row. Masked
+draws at every column keep the id walk exact: it is rejection sampling against
+the masked target ([SPEC_DECODE_CONTRACT.md, section 4i](SPEC_DECODE_CONTRACT.md#4i-sampled-ids-spec_ids_are_sampled)).
+A model that proposes from the committed token on its own must also treat a
+draft it cannot check against a mask as unusable for the current step.
+
+A step with no drafts and no unresolved commit is the ordinary decode of
+section 2, with the rank 2 mask. A request still reasoning, whose grammar
+constrains no token of the step, does not hold the step
+([SPEC_DECODE_CONTRACT.md, section 4h](SPEC_DECODE_CONTRACT.md)).
+
+**Admission.** A model serving only `argmax_ids` refuses structured output,
+except on a launch where every step can be masked: `supports_device_grammar`,
+`supports_narrow_decode` in the `SpecPlan`, and synchronous scheduling. When a
+step falls back to the host (logprobs, a penalty the sampler lacks,
+`device_grammar_enabled` false), it is the ordinary decode under vLLM's host
+mask, without drafts. `bad_words`, `allowed_token_ids` and `min_tokens` stay
+refused.
 
 ## 4. Traces and warmup
 
@@ -205,9 +253,9 @@ device:
 - structured prefill;
 - logprobs, including `logprobs=0`;
 - row-sharded sampling (`sampling_dp > 1`);
-- speculative decoding: a `logits` verify applies the grammar on the host, and
-  a launch whose model serves only `argmax_ids` rejects structured requests at
-  admission;
+- speculative decoding outside section 3a: a `logits` verify applies the grammar
+  on the host, and a launch whose model serves only `argmax_ids` and does not
+  meet section 3a's admission rule rejects structured requests;
 - block-output models;
 - host-only options (`min_p`, `logit_bias`, `bad_words`, `allowed_token_ids`,
   `min_tokens`, custom logits processors).

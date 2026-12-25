@@ -59,7 +59,9 @@ serve speculative decoding within the following execution limits:
 - on a model serving only `argmax_ids`, a request carrying structured output,
   `bad_words`, `allowed_token_ids` or a nonzero `min_tokens` is refused per
   request: the greedy walk cannot apply those, so a verify would answer the
-  request without them. In both modes `logit_bias` is refused. vLLM's own
+  request without them. Structured output is served when the model masks its
+  device sampler (`supports_device_grammar`) on a synchronous launch with
+  narrow decode; section 4i. In both modes `logit_bias` is refused. vLLM's own
   request validation refuses `logit_bias`, and a `min_p` above 1e-5, whenever
   speculation is configured, before the plugin sees the request. vLLM's
   `build_logitsprocs` builds no min_p processor for a speculating launch, so a
@@ -1003,7 +1005,8 @@ reached yet. The mode is per step, and that row would otherwise commit the
 target argmax even with no draft of its own. Padding rows do not decide the
 mode. On a model declaring `spec_ids_are_sampled`, a non-zero temperature
 no longer rules a row out on a device-sampled step (section 4d, rule 2; a
-penalty still does): the `argmax_ids` answer carries the device sampler's draws for it.
+penalty still does), nor does a grammar if it also declares
+`supports_device_grammar` and the launch is synchronous (section 4i): the `argmax_ids` answer carries the device sampler's draws for it.
 
 **What the model returns.** `VerifyOutput(spec_mode="logits", logits=...)`,
 with `logits` a floating point `[B, 1+K, V]` tensor: every submitted row,
@@ -1210,7 +1213,8 @@ with `supports_sample_on_device`.
 **Boundaries.** Only the temperature rule is lifted. A request with a
 presence, frequency or repetition penalty stays plain (the draws carry no
 penalty history, and `TTModelRunner._request_is_argmax_certifiable` keeps the
-penalty sets out), and so does a request asking for logprobs. The token
+penalty sets out), and so does a request asking for logprobs. Apart from a
+grammar the device masks (below), the token
 controls of section 4d are unchanged: on a model serving only `argmax_ids`,
 structured output, `allowed_token_ids`, `bad_words` and a nonzero `min_tokens`
 are still refused per request, logprobs are decoded unspeculated with narrow
@@ -1218,6 +1222,24 @@ decode and refused without it, and `logit_bias` is refused on every
 speculative launch. `min_p`, `top_p` and `top_k` never
 ruled a request out and still do not; a `top_k` the device sampler cannot
 serve makes the step host-sampled, which is the next rule.
+
+**A grammar the device masks.** On a synchronous launch whose model also
+declares `supports_device_grammar`, a structured request stays speculable on a
+device-sampled step. The verify is sent with `defer_device_sampling=True` and
+no `sampling_params`, the model returns an opaque payload, and
+`TTModelRunner.sample_tokens` completes it once vLLM's bitmask exists:
+`sample_deferred_decode` gets `[B, 1+K, W]`, row `[b, j]` the grammar after the
+first `j` drafts, and returns the `VerifyOutput`. Every column is then a draw
+from the masked target, so the walk stays exact and commits no token its
+grammar forbids. Walk, commit and proposal are those of an immediate verify.
+On a model that also serves `logits` such a step is an `argmax_ids` verify
+where it was a `logits` one without the declaration. Admission serves
+structured output on an `argmax_ids`-only plan under the same conditions if
+the plan keeps `supports_narrow_decode`, because a step that falls back to the
+host needs the ordinary decode. An asynchronous launch keeps the rules above:
+its masks are built from placeholder drafts. The mask layout and the model's
+obligations are in
+[DEVICE_GRAMMAR_CONTRACT.md, section 3a](DEVICE_GRAMMAR_CONTRACT.md#3a-a-speculative-verify).
 
 **Host fallback.** A host-sampled step certifies nothing it did not before:
 a sampled request is withheld from the drafts, the step runs as the ordinary
@@ -1358,7 +1380,8 @@ launch with narrow decode, and refused per request on a launch without it
 (section 4d; a model declaring `spec_ids_are_sampled` publishes drafts for a
 sampled request on a device-sampled step, section 4d rule 2); logprobs are
 treated like a penalty (admitted without draft publication with narrow
-decode, refused without it); and structured output, `bad_words`,
+decode, refused without it); and structured output (unless the device sampler
+masks it, section 4i), `bad_words`,
 `allowed_token_ids` and `min_tokens` are refused; a model that serves `logits`
 speculates for all of them (section 4h). The ordinary async capability check
 separately permits

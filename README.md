@@ -831,7 +831,10 @@ expect on such an adapter:
   of which samples on the host withholds the drafts and runs as before;
 - a presence, frequency or repetition penalty keeps a request plain, and
   logprobs, structured output, `bad_words`, `allowed_token_ids` and
-  `min_tokens` are refused on a speculative launch exactly as above;
+  `min_tokens` are refused on a speculative launch exactly as above; the
+  exception is structured output on a synchronous launch whose adapter also
+  declares `supports_device_grammar`, which is masked on the device and drafted
+  ([contract](docs/DEVICE_GRAMMAR_CONTRACT.md#3a-a-speculative-verify));
 - on an adapter that also serves `logits`, the device draws take precedence on
   a device-sampled step and the host `logits` walk serves the rest;
 - a launch without narrow decode still refuses sampled and penalized requests
