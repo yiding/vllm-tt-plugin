@@ -47,7 +47,7 @@ serve different purposes; the adapter must honor both.
 
 | Interface | Adapter responsibility |
 |---|---|
-| `prefill_forward(empty_slots=[...])` | Write each prefill row's state into the corresponding destination slot; preserve live state in other slots. Stateless adapters can ignore `empty_slots`. |
+| `prefill_forward(empty_slots=[...])` | Write each prefill row's state into the corresponding destination slot; preserve live state in other slots. Stateless adapters can ignore `empty_slots`. A chunked prompt's later chunks name the slot its state is in now: the slot its first chunk was given, moved by every `slot_remap` since. |
 | `decode_forward(slot_remap=...)` | Gather old state so destination slot `i` reads old slot `slot_remap[i]` before decode uses that state. `None` means identity. Apply the whole permutation without overwriting state still needed by another destination. |
 | `note_state_slots_moved(moves)` | Optional front-packed execution callback receiving `{old_slot: new_slot}` after the plugin commits a movement. Update adapter-owned session identities; do not repeat a device gather already performed by `decode_forward`. Lane-DP never moves a slot, so it never calls this. |
 | `release_request(slot)` | Optional callback that releases the state of the request currently owning `slot`. The plugin passes the current slot: in front-packed execution not necessarily the original prefill slot, in lane-DP the request's stable row. |

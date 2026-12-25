@@ -1452,8 +1452,9 @@ class TTModelRunner:
 
     def _alloc_prefill_state_slots(self, row_req_ids: list[str]) -> list[int]:
         """Pick each prefilling request's state slot, skipping slots that live
-        off-batch requests own. Prefers its own row (where it decodes), so the
-        steady state moves nothing.
+        off-batch requests own. A request that already has one (a chunked
+        prompt's later chunk) keeps it; a new one prefers its own row (where it
+        decodes), so the steady state moves nothing.
 
         Exhaustion is unreachable: holders and prefills are disjoint and both count
         against ``max_num_seqs``, which is ``n_slots``. Getting here means the map has
@@ -1472,8 +1473,30 @@ class TTModelRunner:
             for req_id, slot in self._req_state_slot.items()
             if req_id not in prefilling and req_id in self.requests
         }
+        # A chunked prefill's later chunk continues a prompt whose state already
+        # sits in a slot (given at its first chunk, then moved by every gather in
+        # between): it keeps that slot. Choosing afresh hands it the lowest free
+        # slot, which is another slot as soon as a request that ended between two
+        # chunks freed a lower one; the prompt's state stays where it was (nc95
+        # 4-stream soak, 2026-12-25). Only a continuing chunk is still in the map
+        # here: finished and preempted requests left it in
+        # ``_release_dead_state_slots``.
+        kept = {
+            req_id: self._req_state_slot[req_id]
+            for req_id in row_req_ids
+            if req_id in self._req_state_slot and req_id in self.requests
+        }
+        if len(set(kept.values())) != len(kept) or set(kept.values()) & held:
+            raise RuntimeError(
+                f"prefill state slots overlap: continuing={kept}, held={sorted(held)}, "
+                f"map={self._req_state_slot}"
+            )
+        held |= set(kept.values())
         slots: list[int] = []
         for row, req_id in enumerate(row_req_ids):
+            if req_id in kept:
+                slots.append(kept[req_id])
+                continue
             if row not in held:
                 slot = row
             else:
