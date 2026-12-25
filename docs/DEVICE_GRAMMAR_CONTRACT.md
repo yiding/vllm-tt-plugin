@@ -170,13 +170,27 @@ entry points cannot be mixed.
 | Bits | Word `w`, bit `j` (LSB first) allows token `32 * w + j`. This is vLLM's and xgrammar's packing. Bits at or above `vocab_size` are ignored. |
 | Rows | Row `r` is decode row `r`, in the same order as `sampling_params` and the post-remap device rows. Rows without a structured request are `-1` (all allowed). |
 | Row count | One sampler: at most `max_batch_size` rows; the adapter pads the rest as all-allowed. Several replicas in one adapter (`data_parallel > 1`): the sum of the replicas' `max_batch_size`, split in replica order. |
-| Empty rows | A row that allows no token is invalid and must raise during validation. |
+| Empty rows | A row that allows no token has no legal draw: see [below](#a-row-that-allows-no-token). |
 | Lifetime | Each call replaces the whole mask. Nothing carries over between steps. |
 | Absent mask | Under async scheduling, `grammar_bitmask` is `None` when every structured request in the step finished while it was in flight. Sample as without grammar. |
 
 Apply the mask after penalties and before temperature, top-k, top-p and
 argmax. Disallowed logits become `-inf`. Padded vocabulary entries beyond
 `vocab_size` must stay excluded.
+
+### A row that allows no token
+
+A grammar can reach a dead end: no token continues it, so its row is all zeros.
+Only the request that owns the row is affected, and only that request should
+end. The model may draw any token for the row, for example EOS. vLLM's grammar
+rejects the token and finishes that request with the finish reason `error`. The
+other rows keep their draws.
+
+An adapter may raise during validation instead, as the shared
+`format_grammar_bitmask` does. That is the worse outcome: an exception here is
+permanent (section 2b, item 5), so it ends every request the engine is serving.
+An adapter must not mask a row to nothing and draw from it: every logit is then
+`-inf`, and the draw is undefined.
 
 ### 3a. A speculative verify
 
