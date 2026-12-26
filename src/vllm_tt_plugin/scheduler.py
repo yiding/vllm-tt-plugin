@@ -31,6 +31,7 @@ from vllm_tt_plugin.config import (
 )
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import mamba_attention_block_size
+from vllm_tt_plugin.prefill_hint import model_tokens_left
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHODS
 from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
 from vllm_tt_plugin.structured_output import (
@@ -1101,12 +1102,54 @@ class TTScheduler(AsyncScheduler):
                     num_external_computed_tokens,
                 )
             grant = self._align_prefill_chunk_end(request, start, num_new_tokens)
+            grant = self._skip_cached_chunks(request, start, grant)
         if grant > 0:
             self._step_granted_tokens = getattr(self, "_step_granted_tokens", 0) + grant
             self._step_granted_rows = (
                 getattr(self, "_step_granted_rows", 0) + grant + self._draft_slots()
             )
         return grant
+
+    def _step_room(self) -> int:
+        """Tokens this step can still grant one more request."""
+        tokens_left = self.max_num_scheduled_tokens - self._step_granted_tokens
+        rows_left = (
+            self.scheduler_config.max_num_batched_tokens - self._step_granted_rows
+        )
+        return min(tokens_left, rows_left - self._draft_slots())
+
+    def _skip_cached_chunks(self, request: Request, start: int, grant: int) -> int:
+        """Lengthen a prompt's first chunk past the part the model has cached.
+
+        For a model that declares ``prefill_reads_whole_sequence`` and tells how
+        much of a request it has left (``prefill_hint``). Its chunks from 0 up
+        to the cached start would compute nothing, each a step of its own with
+        decode steps between. The first chunk instead ends where the first
+        chunk that computes something would have ended, so every later chunk
+        end is unchanged. When the step has no room for that, the chunk stays
+        as vLLM cut it.
+        """
+        if (
+            start != 0
+            or grant <= 0
+            or grant >= request.num_tokens
+            or not getattr(self, "_one_prefill_per_step", False)
+            or getattr(request, "mm_features", None)
+        ):
+            return grant
+        left = self._model_tokens_left(request)
+        if left is None:
+            return grant
+        cached = request.num_tokens - left
+        end = min((cached // grant + 1) * grant, request.num_tokens)
+        return end if end <= self._step_room() else grant
+
+    def _model_tokens_left(self, request: Request) -> int | None:
+        """The model's answer for ``request``, asked once per prefill step."""
+        answers = self.__dict__.setdefault("_step_tokens_left", {})
+        if request.request_id not in answers:
+            answers[request.request_id] = model_tokens_left(request)
+        return answers[request.request_id]
 
     def _draft_slots(self) -> int:
         """Input rows vLLM takes out of ``max_num_batched_tokens`` for each
@@ -1416,6 +1459,7 @@ class TTScheduler(AsyncScheduler):
         are hidden as well. With no partial prompt, the waiting loop admits at
         most one request.
         """
+        self._step_tokens_left = {}
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
         held_partials: list[Request] = []

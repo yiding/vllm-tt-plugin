@@ -59,6 +59,7 @@ from vllm_tt_plugin.platform import (
     _should_pre_register_tt_test_models_from_cli,
     register_tt_models,
 )
+from vllm_tt_plugin.prefill_hint import register_prefill_hint
 from vllm_tt_plugin.utils.dp_discovery import (
     format_tt_visible_devices,
     parse_mesh_grid,
@@ -360,6 +361,7 @@ class TTWorker(WorkerBase):
         # worker construction and init_device only, not around this call.
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
+        register_prefill_hint(getattr(self.model_runner, "model", None))
 
     def take_draft_token_ids(self) -> "DraftTokenIds | None":
         """Hand the runner's proposed drafts to the engine.

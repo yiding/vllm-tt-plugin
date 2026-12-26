@@ -235,6 +235,31 @@ hidden for the step), and with no partial prompt it admits at most one waiting
 request. Decode steps still interleave with the chunks as below, and the next
 prompt starts once the one under way has finished its prefill.
 
+#### Prompts the model has partly cached
+
+vLLM chunks a prompt by its own count of the tokens left. A model with a prefix
+cache of its own knows better: the chunks up to its cached start would compute
+nothing, each in a step of its own with decode steps between. Such a model can
+define the optional method `prefill_tokens_left(tokens)`
+(`vllm_tt_plugin.prefill_hint`): the request's whole sequence in, the number of
+tokens a prefill would still compute out, or `None` for no statement. For a
+model that also declares `prefill_reads_whole_sequence`,
+`TTScheduler._skip_cached_chunks` then ends the first chunk where the first
+chunk that computes something would have ended. All later chunk ends stay the
+same. The chunk counts against the step's token budget in full; when it does
+not fit, the chunk stays as vLLM cut it.
+
+- The scheduler asks only for a request the waiting loop is about to admit, at
+  most once per prefill step, and passes the same array object while the
+  sequence is unchanged, so the model can keep its prefix hashes.
+- The answer is a hint. The model decides again when the prefill runs. A model
+  should keep the cached state it counted on until its next call: if that is
+  lost in between, the step computes the whole prompt while the running
+  requests wait.
+- The scheduler reaches the model inside the engine core process, where the
+  `uni` executor's worker runs as well. With another executor, or when the
+  method raises or answers something that is not a count, vLLM's count applies.
+
 #### Multimodal requests of a model with MambaSpec layers
 
 A model that keeps recurrent state in `MambaSpec` blocks (the Qwen3.8
