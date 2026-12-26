@@ -4,6 +4,7 @@
 """Short prompts of a model that declares ``joined_prefill_limits`` share a
 prefill step. Driven through the real vLLM scheduler."""
 
+import logging
 import random
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from tests.test_one_prefill_per_step import (
 )
 from tests.test_prefill_hint import _Hint
 from vllm_tt_plugin import prefill_hint
+from vllm_tt_plugin import scheduler as scheduler_module
 from vllm_tt_plugin.config import (
     get_tt_joined_prefill_limits,
     store_tt_joined_prefill_limits,
@@ -220,6 +222,29 @@ def test_a_request_whose_grammar_compiles_is_passed_over():
     _add(scheduler, B=10)
     assert _prefilling(_step(scheduler)) == ["A", "B"]
     assert "S" in scheduler.requests
+
+
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+def test_a_debug_line_says_who_starts_and_who_waits(level, monkeypatch):
+    lines = []
+    monkeypatch.setattr(scheduler_module.logger, "level", level)
+    scheduler_module.logger.manager._clear_cache()
+    monkeypatch.setattr(
+        scheduler_module.logger, "debug", lambda text, *args: lines.append(text % args)
+    )
+    scheduler = _scheduler(_model())
+    _add(scheduler, a=50, b=60, c=150)
+    _step(scheduler)
+    monkeypatch.undo()
+    scheduler_module.logger.manager._clear_cache()
+    if level == logging.INFO:
+        assert lines == []
+        return
+    (line,) = lines
+    starts, waits = line.split("starts ")[1].split(", waits ")
+    assert [x.split()[0] for x in starts.strip("[]").split(", ")] == ["a", "b"]
+    assert waits.startswith("[c rendered ") and " queued " in waits
+    assert "compiling" not in line
 
 
 def test_a_request_the_walk_did_not_choose_gets_nothing():

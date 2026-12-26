@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import logging
 import sys
+import time
 import weakref
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
@@ -11,7 +13,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutputs
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1617,7 +1619,41 @@ class TTScheduler(AsyncScheduler):
             self.running.extend(pure_decodes)
             self.max_num_running_reqs = saved_max
             self.max_num_active_reqs = saved_active
+        if logger.isEnabledFor(logging.DEBUG):
+            self._log_prefill_step(result)
         return result
+
+    def _log_prefill_step(self, result: SchedulerOutput) -> None:
+        """Who starts in this prefill step and who still waits. Each with the
+        milliseconds since the frontend rendered it and since the scheduler got
+        it (without vLLM's request events: None)."""
+        wall, now = time.time(), time.monotonic()
+
+        def times(request: Request) -> str:
+            queued = next(
+                (
+                    f"{1e3 * (now - e.timestamp):.1f}"
+                    for e in request.events
+                    if e.type == EngineCoreEventType.QUEUED
+                ),
+                None,
+            )
+            structured = request.structured_output_request
+            compiling = structured is not None and not structured.is_grammar_ready
+            rendered = f"{1e3 * (wall - request.arrival_time):.1f}"
+            return (
+                f"{request.request_id} rendered {rendered} queued {queued}"
+                f"{' compiling' if compiling else ''}"
+            )
+
+        logger.debug(
+            "prefill step at %.4f, ms ago: starts [%s], waits [%s]",
+            wall,
+            ", ".join(
+                times(self.requests[r.req_id]) for r in result.scheduled_new_reqs
+            ),
+            ", ".join(times(r) for r in self.waiting),
+        )
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
