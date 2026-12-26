@@ -20,6 +20,7 @@ from vllm_tt_plugin.config import (
     get_tt_adaptive_block_max_prompt_tokens,
     get_tt_block_kv_extent_tokens,
     get_tt_decode_interleave_config,
+    get_tt_joined_prefill_limits,
     get_tt_output_tokens_per_step,
     get_tt_prefill_chunk_alignment,
     get_tt_prefill_reads_whole_sequence,
@@ -32,6 +33,7 @@ from vllm_tt_plugin.config import (
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.mamba_state import mamba_attention_block_size
 from vllm_tt_plugin.prefill_hint import model_tokens_left
+from vllm_tt_plugin.prefill_join import first_token_kind
 from vllm_tt_plugin.spec_admission import MODEL_OWNED_DRAFT_METHODS
 from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID
 from vllm_tt_plugin.structured_output import (
@@ -692,6 +694,13 @@ class TTScheduler(AsyncScheduler):
         self._one_prefill_per_step = get_tt_prefill_reads_whole_sequence(
             self.vllm_config
         )
+        # Lifts that rule for short prompts, when the model takes several at once.
+        # See _choose_joined_prompts.
+        self._joined_prefill_limits = (
+            get_tt_joined_prefill_limits(self.vllm_config)
+            if self._one_prefill_per_step
+            else None
+        )
         self._output_tokens_per_step = get_tt_output_tokens_per_step(self.vllm_config)
         self._is_block_output_model = is_tt_block_output_model(self.vllm_config)
         self._requests_cannot_resume = tt_requests_cannot_resume(self.vllm_config)
@@ -1072,8 +1081,10 @@ class TTScheduler(AsyncScheduler):
     # hook so chunk ends can be aligned before any block is allocated.
     @property
     def need_mamba_block_aligned_split(self) -> bool:
-        return bool(getattr(self, "_base_need_mamba_split", False)) or (
-            getattr(self, "_prefill_chunk_alignment", 0) > 1
+        return (
+            bool(getattr(self, "_base_need_mamba_split", False))
+            or getattr(self, "_prefill_chunk_alignment", 0) > 1
+            or bool(getattr(self, "_joined_prompts", None))
         )
 
     @need_mamba_block_aligned_split.setter
@@ -1092,7 +1103,20 @@ class TTScheduler(AsyncScheduler):
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
-        grant = self._multimodal_prefill_grant(request, start, num_new_tokens)
+        joined = getattr(self, "_joined_prompts", None)
+        if joined:
+            # The step's prompts were chosen beforehand, each with its whole
+            # rest. Any other request, and one that does not fit after all,
+            # gets nothing, so vLLM stops admitting for this step.
+            grant = request.num_tokens - start
+            if (
+                request.request_id not in joined
+                or grant > self._step_room()
+                or not self._ends_in_one_step(request, start)
+            ):
+                return 0
+        else:
+            grant = self._multimodal_prefill_grant(request, start, num_new_tokens)
         if grant is None:
             if getattr(self, "_base_need_mamba_split", False):
                 num_new_tokens = super()._mamba_block_aligned_split(
@@ -1109,6 +1133,91 @@ class TTScheduler(AsyncScheduler):
                 getattr(self, "_step_granted_rows", 0) + grant + self._draft_slots()
             )
         return grant
+
+    def _ends_in_one_step(self, request: Request, start: int) -> bool:
+        """Whether vLLM lets a prefill from ``start`` run to the end of the
+        request. It ends a chunk early where it must save recurrent state."""
+        rest = request.num_tokens - start
+        return not getattr(self, "_base_need_mamba_split", False) or (
+            super()._mamba_block_aligned_split(
+                request, rest, start - request.num_computed_tokens, 0
+            )
+            == rest
+        )
+
+    def _choose_joined_prompts(self, free: int) -> list[str]:
+        """The waiting prompts to prefill together in this step, or none.
+
+        For a model that declares ``joined_prefill_limits``. Goes through the
+        waiting queue in its order and takes prompts while there are at most
+        ``prompts`` of them, one of the ``free`` places is left for each, their
+        tokens left sum to at most ``tokens`` and the step has room. The first
+        prompt that does not fit ends the walk: nothing overtakes. Only a
+        request whose grammar is still compiling is passed over, as vLLM does.
+        Fewer than two: none, and the step admits one prompt as usual.
+        """
+        limits = getattr(self, "_joined_prefill_limits", None)
+        if limits is None or self.kv_holding_waiting:
+            return []
+        if min(free, len(self.waiting)) < 2:
+            return []
+        chosen: list[str] = []
+        kind = None
+        tokens = limits["tokens"]
+        step_tokens = self.max_num_scheduled_tokens
+        step_rows = self.scheduler_config.max_num_batched_tokens
+        for request in self.waiting:
+            if len(chosen) >= min(free, limits["prompts"]):
+                break
+            if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+                structured = request.structured_output_request
+                if structured is None or structured.grammar is None:
+                    continue
+                if isinstance(structured.grammar, Exception):
+                    continue
+            elif request.status != RequestStatus.WAITING:
+                break
+            its_kind = first_token_kind(
+                request,
+                self.vllm_config,
+                limits["max_device_top_k"],
+                self.structured_output_manager,
+            )
+            if (
+                its_kind is None
+                or its_kind != (kind or its_kind)
+                or request.num_computed_tokens
+                or request.num_preemptions
+                or request.num_output_tokens
+                or request.mm_features
+                or request.has_encoder_inputs
+                or request.streaming_queue is not None
+            ):
+                break
+            start = self._cached_by_vllm(request)
+            rest = request.num_tokens - start
+            left = self._model_tokens_left(request)
+            tokens -= rest if left is None else min(left, rest)
+            step_tokens -= rest
+            step_rows -= rest + self._draft_slots()
+            if (
+                tokens < 0
+                or step_tokens < 0
+                or step_rows < 0
+                or not self._ends_in_one_step(request, start)
+            ):
+                break
+            chosen.append(request.request_id)
+            kind = its_kind
+        return chosen if len(chosen) > 1 else []
+
+    def _cached_by_vllm(self, request: Request) -> int:
+        """Tokens of a waiting request in vLLM's prefix cache. A KV connector's
+        tokens are left out, and with them the count is too low, never too
+        high."""
+        if self.kv_cache_manager.enable_kv_cache_events:
+            return 0  # a lookup may publish events, and vLLM makes its own
+        return int(self._get_local_prefix_cache_hit(request)[1])
 
     def _step_room(self) -> int:
         """Tokens this step can still grant one more request."""
@@ -1457,7 +1566,8 @@ class TTScheduler(AsyncScheduler):
         most one prefilling request. While a prompt is partial, only its next
         chunk is scheduled: the other partial prefills and both waiting queues
         are hidden as well. With no partial prompt, the waiting loop admits at
-        most one request.
+        most one request, or the short prompts ``_choose_joined_prompts`` picks
+        for a model that takes several at once.
         """
         self._step_tokens_left = {}
         pure_decodes = [r for r in self.running if not r.is_prefill_chunk]
@@ -1478,8 +1588,13 @@ class TTScheduler(AsyncScheduler):
         if one_prefill and not partial_prefills:
             # The waiting loop stops admitting once its running count, which
             # includes paused streaming sessions, reaches this cap.
+            self._joined_prompts = self._choose_joined_prompts(
+                self.max_num_active_reqs - self.num_waiting_for_streaming_input
+            )
             self.max_num_active_reqs = min(
-                self.max_num_active_reqs, self.num_waiting_for_streaming_input + 1
+                self.max_num_active_reqs,
+                self.num_waiting_for_streaming_input
+                + max(1, len(self._joined_prompts)),
             )
         if hide_waiting:
             self.waiting = create_request_queue(self.policy)
@@ -1489,6 +1604,7 @@ class TTScheduler(AsyncScheduler):
             result = super().schedule()
         finally:
             self._hidden_decodes = 0
+            self._joined_prompts = []
             if hide_waiting:
                 # Requests the step preempted went to the hidden queues.
                 if self.waiting:

@@ -67,6 +67,9 @@ _SUPPORTS_STAGE_OUTPUTS_KEY = "_tt_supports_stage_outputs"
 _MAMBA_SPEC_LAYERS_KEY = "_tt_mamba_spec_layers"
 _PREFILL_READS_WHOLE_SEQUENCE_KEY = "_tt_prefill_reads_whole_sequence"
 _DEVICE_MIN_P_KEY = "_tt_device_min_p"
+# The model capability, and the key its checked value is stored under.
+JOINED_PREFILL_LIMITS = "joined_prefill_limits"
+_JOINED_PREFILL_LIMITS_KEY = "_tt_joined_prefill_limits"
 
 
 def get_tt_data_parallel_size(vllm_config: "VllmConfig") -> int:
@@ -346,6 +349,49 @@ def store_tt_prefill_reads_whole_sequence(
         additional = {}
         vllm_config.additional_config = additional
     additional[_PREFILL_READS_WHOLE_SEQUENCE_KEY] = bool(declared)
+
+
+def get_tt_joined_prefill_limits(vllm_config: "VllmConfig") -> dict[str, Any] | None:
+    """The model's ``joined_prefill_limits`` as stored at launch, or ``None``."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return additional.get(_JOINED_PREFILL_LIMITS_KEY)
+
+
+def store_tt_joined_prefill_limits(
+    vllm_config: "VllmConfig", capabilities: dict | None
+) -> None:
+    """Check the model class's ``joined_prefill_limits`` and store it for
+    ``TTScheduler``, with ``max_device_top_k``: a request beyond that is sampled
+    on the host, which decides whom it may share a prefill step with."""
+    capabilities = capabilities or {}
+    limits = capabilities.get(JOINED_PREFILL_LIMITS)
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        additional = {}
+        vllm_config.additional_config = additional
+    additional.pop(_JOINED_PREFILL_LIMITS_KEY, None)
+    if limits is None:
+        return
+
+    def count(name: str, least: int) -> int:
+        value = limits[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < least:
+            raise ValueError(
+                f"{JOINED_PREFILL_LIMITS}[{name!r}] must be an integer of at "
+                f"least {least}, got {value!r}"
+            )
+        return value
+
+    if not isinstance(limits, dict) or set(limits) != {"prompts", "tokens"}:
+        raise ValueError(
+            f"{JOINED_PREFILL_LIMITS} must be None or a dict of 'prompts' and "
+            f"'tokens', got {limits!r}"
+        )
+    additional[_JOINED_PREFILL_LIMITS_KEY] = {
+        "prompts": count("prompts", 2),
+        "tokens": count("tokens", 1),
+        "max_device_top_k": capabilities.get("max_device_top_k"),
+    }
 
 
 def get_tt_device_min_p(vllm_config: "VllmConfig") -> bool:

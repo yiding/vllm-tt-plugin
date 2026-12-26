@@ -41,6 +41,7 @@ from vllm_tt_plugin.config import (
     store_tt_lane_count,
     store_tt_mamba_spec_layers,
     store_tt_output_tokens_per_step,
+    store_tt_joined_prefill_limits,
     store_tt_prefill_reads_whole_sequence,
     store_tt_spec_plan,
     store_tt_supports_device_grammar,
@@ -2432,6 +2433,7 @@ class TTPlatform(Platform):
             vllm_config,
             bool((model_capabilities or {}).get("prefill_reads_whole_sequence", False)),
         )
+        store_tt_joined_prefill_limits(vllm_config, model_capabilities)
         # Rewrites scheduler_config; nothing between here and the closing
         # ``verify_max_model_len`` reads the fields it touches.
         _apply_chunked_prefill_policy(vllm_config, model_capabilities, model_class)

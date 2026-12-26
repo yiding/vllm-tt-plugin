@@ -260,6 +260,43 @@ not fit, the chunk stays as vLLM cut it.
   `uni` executor's worker runs as well. With another executor, or when the
   method raises or answers something that is not a count, vLLM's count applies.
 
+#### Several short prompts in one step
+
+A model that declares `prefill_reads_whole_sequence` can lift the rule of one
+prefilling request per step for short prompts, when it can prefill several
+together for less than one after another. It declares
+`joined_prefill_limits = {"prompts": P, "tokens": T}`
+(`vllm_tt_plugin.config`); absent or `None`, nothing changes. For a model
+without `prefill_reads_whole_sequence` the capability has no effect: a step may
+carry several prompts there anyway.
+
+With no partial prompt, `TTScheduler._choose_joined_prompts` goes through the
+waiting queue in its order. It takes prompts while there are at most `P`, a
+place is free for each, their tokens left sum to at most `T`, and the step's
+token budget holds them. The first prompt that does not fit ends the walk, so
+nothing overtakes; only a request whose grammar is still compiling is passed
+over. Two or more go into one step, each with its whole rest. Otherwise the
+step admits one prompt as above. Nothing waits for more arrivals.
+
+The tokens left are the model's answer (`prefill_tokens_left`, above) or else
+vLLM's own count: the request's tokens less those in vLLM's prefix cache.
+
+A prompt is prefilled alone when it
+
+- has multimodal items or encoder inputs, comes from a streaming-input session,
+  or replays tokens after a preemption;
+- cannot finish in one step, because vLLM ends its chunk early to save
+  recurrent state (`MambaSpec` layers);
+- needs another way of sampling its first token than the others. A step samples
+  on the device or on the host as a whole. Plain requests join plain ones,
+  structured requests join structured ones, and a request that needs the host
+  for another reason joins none (`vllm_tt_plugin.prefill_join`).
+
+The step returns when all its prompts are done, so their first tokens come out
+together, and the running requests wait for the whole step. An abort is handled
+between steps: the aborted request's first token is dropped and the others are
+not touched.
+
 #### Multimodal requests of a model with MambaSpec layers
 
 A model that keeps recurrent state in `MambaSpec` blocks (the Qwen3.8
