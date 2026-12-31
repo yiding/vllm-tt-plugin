@@ -592,40 +592,45 @@ def accept_greedy_drafts(
     ids = argmax_ids.to(torch.int32)
     if num_drafts == 0:
         # A narrow step: the model was handed one column because no row carried
-        # a draft, so every row commits that column and nothing else. Handled
-        # before the walk because an argmax over a zero-width reduction raises.
+        # a draft, so every row commits that column and nothing else.
         return ids, torch.ones(rows, dtype=torch.int32)
-    matched = ids[:, :num_drafts] == draft_token_ids.to(torch.int32)
-    # A column past a row's own count holds padding, not a candidate, so it can
-    # neither be accepted nor reject the row.
-    valid = torch.arange(num_drafts).unsqueeze(0) < num_valid_drafts.unsqueeze(1)
-    if bool((draft_token_ids.eq(PLACEHOLDER_TOKEN_ID) & valid).any()):
-        # The padding marker inside a row's own count is not a token the model
-        # can have chosen, so nothing downstream can catch it: the model is
-        # handed the same column, returns it unchanged, the comparison above
-        # matches, and the marker commits as an output token. The caller
-        # counted more drafts than it delivered.
-        raise ValueError(
-            "accept_greedy_drafts was given PLACEHOLDER_TOKEN_ID as a draft "
-            "inside a row's num_valid_drafts prefix: num_valid_drafts "
-            f"{num_valid_drafts.tolist()} against draft_token_ids "
-            f"{draft_token_ids.tolist()}"
-        )
-    rejected = valid & ~matched
-    # argmax over an all-False row returns 0, so the index is only meaningful
-    # once a rejection is known to exist.
-    first_rejection = rejected.to(torch.int8).argmax(dim=1)
-    counts = torch.where(
-        rejected.any(dim=1), first_rejection + 1, num_valid_drafts.to(torch.int64) + 1
-    ).to(torch.int32)
-
-    columns = torch.arange(width).unsqueeze(0).expand(rows, width)
-    committed = torch.where(
-        columns < counts.to(torch.int64).unsqueeze(1),
-        ids,
-        torch.full_like(ids, PLACEHOLDER_TOKEN_ID),
+    # Walked over Python lists: a block holds a few ids per row, and one torch
+    # call costs more than walking a row of them.
+    committed: list[list[int]] = []
+    counts: list[int] = []
+    drafts_by_row = draft_token_ids.tolist()
+    valid_by_row = num_valid_drafts.tolist()
+    for row_ids, raw_drafts, drafts, valid in zip(
+        ids.tolist(),
+        drafts_by_row,
+        draft_token_ids.to(torch.int32).tolist(),
+        valid_by_row,
+    ):
+        # A column past a row's own count holds padding, not a candidate, so it
+        # can neither be accepted nor reject the row.
+        if PLACEHOLDER_TOKEN_ID in raw_drafts[: max(valid, 0)]:
+            # The padding marker inside a row's own count is not a token the
+            # model can have chosen, so nothing downstream can catch it: the
+            # model is handed the same column, returns it unchanged, the
+            # comparison below matches, and the marker commits as an output
+            # token. The caller counted more drafts than it delivered.
+            raise ValueError(
+                "accept_greedy_drafts was given PLACEHOLDER_TOKEN_ID as a draft "
+                "inside a row's num_valid_drafts prefix: num_valid_drafts "
+                f"{valid_by_row} against draft_token_ids {drafts_by_row}"
+            )
+        count = valid + 1
+        for column in range(min(valid, num_drafts)):
+            if row_ids[column] != drafts[column]:
+                count = column + 1
+                break
+        kept = row_ids[: max(count, 0)]
+        committed.append(kept + [PLACEHOLDER_TOKEN_ID] * (width - len(kept)))
+        counts.append(count)
+    return (
+        torch.tensor(committed, dtype=torch.int32).reshape(rows, width),
+        torch.tensor(counts, dtype=torch.int32),
     )
-    return committed, counts
 
 
 __all__ = [
