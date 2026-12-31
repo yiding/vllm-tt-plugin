@@ -1526,6 +1526,12 @@ class TTModelRunner:
                 f"duplicated={duplicates}, capacity={n_slots}, "
                 f"map={self._req_state_slot}"
             )
+        if want == list(range(len(want))):
+            # Every row already reads its own slot, and the slots no row wants
+            # stay where they are.
+            self._pending_state_slot_settle = None
+            self._pending_state_slot_moves = None
+            return None
         taken = set(want)
         remap = want + [s for s in range(n_slots) if s not in taken]
         # The gather moves every slot, not just the batch rows: ownership must follow.
@@ -1545,10 +1551,6 @@ class TTModelRunner:
         self._pending_state_slot_moves = {
             remap[i]: i for i in range(n_slots) if remap[i] != i
         }
-        if all(remap[i] == i for i in range(n_slots)):
-            self._pending_state_slot_settle = None
-            self._pending_state_slot_moves = None
-            return None
         return torch.tensor(remap, dtype=torch.int32)
 
     def note_decode_state_slots_settled(self) -> None:
