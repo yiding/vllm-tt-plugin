@@ -319,15 +319,14 @@ class TTModelInput:
     spec_predecessor: Any | None = None
 
 
-def live_row_index(
+def live_block_rows(
     model_input: TTModelInput, row_req_ids: list[str] | None = None
-) -> torch.Tensor:
-    """The block row of each live request, as an int64 index.
+) -> list[int]:
+    """The block row of each live request, in ``row_req_ids`` order, whichever
+    layout built the step.
 
-    ``tensor[live_row_index(model_input)]`` selects the live rows of any
-    ``[B, ...]`` tensor of the step in ``row_req_ids`` order, whichever layout
-    built the step. A front-packed build leaves ``live_rows`` unset and gets
-    ``arange(len(row_req_ids))``. ``row_req_ids`` defaults to the step's own;
+    A front-packed build leaves ``live_rows`` unset and gets
+    ``range(len(row_req_ids))``. ``row_req_ids`` defaults to the step's own;
     a caller handed the live requests separately passes those, so the rows
     answer for the list it is iterating.
     """
@@ -339,13 +338,21 @@ def live_row_index(
         )
     live_rows = getattr(model_input, "live_rows", None)
     if live_rows is None:
-        return torch.arange(len(row_req_ids), dtype=torch.int64)
+        return list(range(len(row_req_ids)))
     if len(live_rows) != len(row_req_ids):
         raise RuntimeError(
             f"live_rows names {len(live_rows)} rows for {len(row_req_ids)} "
             f"live requests {row_req_ids}: {live_rows}"
         )
-    return torch.as_tensor(live_rows, dtype=torch.int64)
+    return list(live_rows)
+
+
+def live_row_index(
+    model_input: TTModelInput, row_req_ids: list[str] | None = None
+) -> torch.Tensor:
+    """``live_block_rows`` as an int64 index: ``tensor[live_row_index(...)]``
+    selects the live rows of any ``[B, ...]`` tensor of the step."""
+    return torch.tensor(live_block_rows(model_input, row_req_ids), dtype=torch.int64)
 
 
 def penalty_history(output_tokens: torch.Tensor) -> list[list[int]]:

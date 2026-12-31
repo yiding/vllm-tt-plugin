@@ -83,6 +83,7 @@ from vllm_tt_plugin.model_input import (
     TTModelInput,
     TTSamplingParams,
     declares_device_min_p,
+    live_block_rows,
     live_row_index,
     model_sampling_fields,
     penalty_history,
@@ -2067,7 +2068,7 @@ class TTModelRunner:
                 ],
                 dim=1,
             )
-        live_rows = live_row_index(model_input, row_req_ids).tolist()
+        live_rows = live_block_rows(model_input, row_req_ids)
         if model_input.spec_mode is None:
             positions = self._committed_positions_from_state(
                 row_req_ids,
@@ -2114,6 +2115,7 @@ class TTModelRunner:
                 f"[{rows}, {num_drafts}], one row per verified row"
             )
         offered = drafted.num_valid
+        offered_by_row = None
         if offered is not None:
             if offered.dtype != torch.int32:
                 raise ValueError(
@@ -2127,19 +2129,20 @@ class TTModelRunner:
                     f"num_valid of shape {tuple(offered.shape)}; the contract "
                     f"is [{rows}], one count per verified row"
                 )
-            if bool(((offered < 0) | (offered > num_drafts)).any()):
+            offered_by_row = offered.tolist()
+            if any(not 0 <= count <= num_drafts for count in offered_by_row):
                 raise ValueError(
                     f"TT model {type(self.model).__name__} returned a "
                     f"num_valid outside [0, {num_drafts}]: "
-                    f"{offered.tolist()}; a row offers at most the draft "
+                    f"{offered_by_row}; a row offers at most the draft "
                     "length the plan resolved, and 0 to offer nothing"
                 )
-        offered_by_row = None if offered is None else offered.tolist()
         # A drafter that offers nothing on any row has declined the step. Its
         # ids are then never read, so there is nothing to range-check, and the
         # publish loop below reduces to erasing each live row's last proposal;
         # the declining drafter's common step skips the rest.
         declined = offered_by_row is not None and not any(offered_by_row)
+        drafts_by_row = draft_token_ids.tolist()
         if not declined:
             # Range-checked before the ids reach the scheduler, because a
             # draft it stores is verified next step and committed if the model
@@ -2148,15 +2151,15 @@ class TTModelRunner:
             # are checked: a row's unoffered tail is never read, so a drafter
             # may pad it with the placeholder or with anything else.
             vocab = int(self.input_batch.vocab_size)
-            if offered is None:
-                out_of_range = (draft_token_ids < 0) | (draft_token_ids >= vocab)
-            else:
-                columns = torch.arange(num_drafts).unsqueeze(0)
-                is_offered = columns < offered.to(torch.int64).unsqueeze(1)
-                out_of_range = (
-                    (draft_token_ids < 0) | (draft_token_ids >= vocab)
-                ) & is_offered
-            if bool(out_of_range.any()):
+            if any(
+                not 0 <= token < vocab
+                for row, row_drafts in enumerate(drafts_by_row)
+                for token in (
+                    row_drafts
+                    if offered_by_row is None
+                    else row_drafts[: offered_by_row[row]]
+                )
+            ):
                 raise ValueError(
                     f"TT model {type(self.model).__name__} proposed a draft "
                     f"token id outside [0, {vocab}); a drafter offering nothing "
@@ -2235,7 +2238,7 @@ class TTModelRunner:
             usable = max(0, min(row_offered, room))
             self._publish_draft(
                 req_id,
-                [int(token) for token in draft_token_ids[row, :usable]],
+                drafts_by_row[row][:usable],
                 model_input.perform_device_sampling,
             )
 
@@ -2252,16 +2255,22 @@ class TTModelRunner:
         Padding rows carry an input position of -1 and come out negative here,
         which is what marks them as rows no request owns.
         """
-        first = (
-            input_positions if input_positions.dim() == 1 else input_positions[:, 0]
-        ).to(torch.int32)
-        offsets = torch.arange(1, width + 1, dtype=torch.int32)
-        positions = first.unsqueeze(1) + offsets.unsqueeze(0)
+        firsts = (
+            input_positions.tolist()
+            if input_positions.dim() == 1
+            else [row[0] for row in input_positions.tolist()]
+        )
         # A padding row's input position is -1, and the offsets would turn that
         # into 0, 1, 2 and so on, which is exactly where a request starting
         # from nothing would sit. The drafter is handed no live-row mask, so the
         # position is the only thing that marks a row as owned by no request.
-        return positions.masked_fill((first < 0).unsqueeze(1), -1)
+        return torch.tensor(
+            [
+                [-1] * width if first < 0 else list(range(first + 1, first + 1 + width))
+                for first in firsts
+            ],
+            dtype=torch.int32,
+        ).reshape(-1, width)
 
     def _committed_positions_from_state(
         self,
@@ -4083,18 +4092,19 @@ class TTModelRunner:
         would report tokens the commit then refuses to write, and the request's
         own history and the engine's would disagree about its text.
         """
-        live = live_row_index(model_input)
         max_model_len = int(self.model_config.max_model_len)
-        positions = model_input.input_positions
-        first = (positions if positions.dim() == 1 else positions[:, 0])[live]
-        block = committed[live].tolist()
+        positions = model_input.input_positions.tolist()
+        committed_by_row = committed.tolist()
+        counts_by_row = counts.tolist()
         prefixes: list[list[int]] = []
-        for row, count in enumerate(counts[live].tolist()):
+        for row in live_block_rows(model_input):
+            first = positions[row]
+            if isinstance(first, list):
+                first = first[0]
             # One past the row's last committed token is where this step writes.
-            start = int(first[row]) + 1
-            room = max(0, max_model_len - start)
-            keep = min(int(count), room)
-            prefixes.append([int(token) for token in block[row][:keep]])
+            room = max(0, max_model_len - (first + 1))
+            keep = min(counts_by_row[row], room)
+            prefixes.append(committed_by_row[row][:keep])
         return prefixes
 
     def commit_spec_acceptance(
@@ -4117,11 +4127,11 @@ class TTModelRunner:
         step's proposal (``spec_chain``): the proposal fills its rows.
         """
         row_req_ids = model_input.row_req_ids
-        live = live_row_index(model_input)
         committed_by_req = self._apply_committed_spec_tokens_to_state(
             row_req_ids,
-            committed[live],
-            counts[live],
+            live_block_rows(model_input),
+            committed,
+            counts,
             skip_req_ids=skip_req_ids,
         )
         if getattr(self, "_spec_drafts_from_model", False):
@@ -4225,12 +4235,15 @@ class TTModelRunner:
     def _apply_committed_spec_tokens_to_state(
         self,
         row_req_ids: list[str],
+        live_rows: list[int],
         committed: torch.Tensor,
         counts: torch.Tensor,
         *,
         skip_req_ids: set[str] | None = None,
     ) -> dict[str, list[int]]:
         """Commit each row's accepted prefix and record its count.
+
+        ``live_rows[i]`` is the block row of ``row_req_ids[i]``.
 
         Separate from ``_apply_sampled_tokens_to_state`` rather than widening
         it. That function commits one fixed width for every row of every step
@@ -4242,17 +4255,17 @@ class TTModelRunner:
         which become the step's output.
         """
         max_model_len = self.model_config.max_model_len
-        committed_np = committed.numpy()
+        committed_by_row = committed.tolist()
+        counts_by_row = counts.tolist()
         skipped = set(skip_req_ids or ())
         committed_by_req: dict[str, list[int]] = {}
-        for row, req_id in enumerate(row_req_ids):
+        for row, req_id in zip(live_rows, row_req_ids, strict=True):
             if req_id in skipped:
                 # A forced prefix-cache reset already accounted for this frame.
                 # Writing it would replay tokens the scheduler has discarded,
                 # and proposing from it would draft a continuation of them.
                 continue
-            count = int(counts[row])
-            block = [int(token) for token in committed_np[row, :count]]
+            block = committed_by_row[row][: counts_by_row[row]]
             batch_row = self.input_batch.req_id_to_index.get(req_id)
             if batch_row is not None:
                 start = int(self.input_batch.num_tokens[batch_row])
