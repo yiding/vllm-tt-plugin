@@ -20,6 +20,7 @@ from vllm_tt_plugin.model_input import (
     TTCompactedHostLogits,
     declares_device_min_p,
     model_sampling_fields,
+    replace_fields,
 )
 from vllm_tt_plugin.scheduler import (
     get_tt_forced_reset_discard_counts,
@@ -1769,7 +1770,7 @@ class TTAsyncDecodeController:
                 sampled = _verify_output_tensor(
                     sampled, type(self.runner.model).__name__, spec_mode
                 )
-            completed_submission = replace(
+            completed_submission = replace_fields(
                 submission,
                 tt_out=sampled,
                 read_events=None,
@@ -1779,7 +1780,7 @@ class TTAsyncDecodeController:
             if finalized is None:
                 raise RuntimeError("deferred device sampling produced no output")
             if verify_output is not None:
-                finalized = replace(finalized, verify_output=verify_output)
+                finalized = replace_fields(finalized, verify_output=verify_output)
         except Exception:
             fail_deferred()
             raise

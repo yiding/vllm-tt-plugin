@@ -88,6 +88,7 @@ from vllm_tt_plugin.model_input import (
     penalty_history,
     penalty_prompt_ids,
     prefill_reads_whole_sequence,
+    replace_fields,
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.platform import TTPlatform
@@ -3683,7 +3684,7 @@ class TTModelRunner:
                 if grammar_output is not None
                 else ()
             )
-            model_input = replace(
+            model_input = replace_fields(
                 model_input,
                 structured_output_req_ids=(
                     model_input.structured_output_req_ids.intersection(grammar_req_ids)
@@ -3691,7 +3692,7 @@ class TTModelRunner:
             )
         if bitmask is None:
             return model_input
-        return replace(model_input, grammar_bitmask=[bitmask])
+        return replace_fields(model_input, grammar_bitmask=[bitmask])
 
     def _finish_async_decode(
         self,
@@ -4252,7 +4253,7 @@ class TTModelRunner:
             return self.apply_and_build_runner_output(
                 torch.tensor([], dtype=torch.int32), None
             )
-        fwd = replace(
+        fwd = replace_fields(
             fwd,
             model_input=self._apply_grammar_to_input(
                 fwd.model_input, grammar_output, lane_total=None
@@ -4668,20 +4669,20 @@ class TTModelRunner:
         )
         verify = getattr(finalized, "verify_output", None)
         if verify is not None:
-            fwd = replace(
+            fwd = replace_fields(
                 fwd,
                 spec_hidden=verify.hidden,
-                decode_submission=replace(
+                decode_submission=replace_fields(
                     fwd.decode_submission,
                     spec_hidden=verify.hidden,
                     verify_output=verify,
                 ),
             )
-        return replace(
+        return replace_fields(
             fwd,
             tt_out=finalized.tt_out,
             tt_log_probs=finalized.tt_log_probs,
-            model_input=replace(
+            model_input=replace_fields(
                 fwd.model_input,
                 grammar_bitmask=[None],
                 defer_device_sampling=False,

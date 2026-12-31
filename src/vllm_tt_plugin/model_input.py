@@ -370,6 +370,24 @@ def live_row_index(
     return torch.tensor(live_block_rows(model_input, row_req_ids), dtype=torch.int64)
 
 
+def replace_fields(obj: Any, **changes: Any) -> Any:
+    """``dataclasses.replace`` for the step's records, without calling ``__init__``.
+
+    ``replace`` passes every field through ``__init__``, and a frozen
+    dataclass's ``__init__`` sets them one ``object.__setattr__`` at a time: a
+    ``TTModelInput`` has more than thirty. This copies the instance's
+    ``__dict__`` instead, so it is only for a dataclass whose fields all live
+    there and which has no ``__post_init__`` to run again.
+    """
+    unknown = changes.keys() - vars(obj).keys()
+    if unknown:
+        raise TypeError(f"{type(obj).__name__} has no field {sorted(unknown)}")
+    copy = object.__new__(type(obj))
+    vars(copy).update(vars(obj))
+    vars(copy).update(changes)
+    return copy
+
+
 def penalty_history(output_tokens: torch.Tensor) -> list[list[int]]:
     """Each row's committed output, with TT's -1 padding removed."""
     return [[token for token in row.tolist() if token != -1] for row in output_tokens]
