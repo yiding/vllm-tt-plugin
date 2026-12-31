@@ -5,8 +5,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
@@ -248,6 +250,20 @@ def reorder_grammar_bitmask_for_tt_batch(
     return reordered_bitmask
 
 
+@dataclass
+class LastGrammarBlock:
+    """The last block ``spec_grammar_bitmask_for_tt_batch`` built for a runner.
+
+    ``layout`` is its shape and how many columns of each batch row came from
+    the scheduler's bitmask; every other column is all ones. The block is a
+    copy, so vLLM filling its own buffer again does not reach it, and nothing
+    may write into it after it was handed on.
+    """
+
+    bitmask: torch.Tensor | None = None
+    layout: tuple | None = None
+
+
 def spec_grammar_bitmask_for_tt_batch(
     *,
     bitmask: torch.Tensor,
@@ -256,6 +272,7 @@ def spec_grammar_bitmask_for_tt_batch(
     row_req_ids: Sequence[str | None],
     batch_length: int,
     width: int | None,
+    last: LastGrammarBlock | None = None,
 ) -> torch.Tensor:
     """Unpack a speculating launch's bitmask into the TT batch layout.
 
@@ -278,14 +295,11 @@ def spec_grammar_bitmask_for_tt_batch(
     Raises when ``rows_per_request`` does not account for the bitmask exactly,
     because a request whose row count is wrong shifts the mask of every
     structured request after it.
-    """
-    words = int(bitmask.shape[1])
-    shape = (batch_length, words) if width is None else (batch_length, width, words)
-    # Uninitialised: the loop below writes every word once. At a vocabulary of
-    # 262144 a row is 32 KB, so filling the whole block first would write most
-    # of it twice.
-    unpacked = torch.empty(shape, dtype=bitmask.dtype, device=bitmask.device)
 
+    ``last`` holds the block of the call before. If this one would have the
+    same shape and words, that same tensor is returned: a grammar's row often
+    stays what it was, and the caller can then tell by the object.
+    """
     first_row: dict[str, int] = {}
     offset = 0
     for req_id in structured_output_request_ids:
@@ -306,18 +320,32 @@ def spec_grammar_bitmask_for_tt_batch(
             "step disagree about how many rows each request owns"
         )
 
-    unmasked = list(range(min(batch_length, len(row_req_ids)), batch_length))
-    for local_row, req_id in enumerate(row_req_ids[:batch_length]):
-        start = first_row.get(req_id) if req_id is not None else None
-        if start is None:
-            unmasked.append(local_row)
-            continue
-        if width is None:
-            unpacked[local_row] = bitmask[start]
-            continue
-        columns = min(width, rows_per_request[req_id])
-        unpacked[local_row, :columns] = bitmask[start : start + columns]
-        unpacked[local_row, columns:] = -1
-    for local_row in unmasked:
-        unpacked[local_row] = -1
-    return unpacked
+    # NumPy views: each slice copied or compared below costs several times more
+    # as a torch call.
+    source = bitmask.numpy()
+    columns = 1 if width is None else width
+    shape = (batch_length, columns, source.shape[1])
+    # Per batch row that owns bitmask rows: the first of them, and how many.
+    owned = {
+        row: (first_row[req_id], min(columns, rows_per_request[req_id]))
+        for row, req_id in enumerate(row_req_ids[:batch_length])
+        if req_id in first_row
+    }
+    layout = (shape, width is None, {row: count for row, (_, count) in owned.items()})
+    if last is not None and last.layout == layout:
+        kept = last.bitmask.numpy().reshape(shape)
+        if all(
+            (kept[row, :count] == source[start : start + count]).all()
+            for row, (start, count) in owned.items()
+        ):
+            return last.bitmask
+
+    unpacked = np.empty(shape, dtype=source.dtype)
+    for row in range(batch_length):
+        start, count = owned.get(row, (0, 0))
+        unpacked[row, :count] = source[start : start + count]
+        unpacked[row, count:] = -1
+    block = torch.from_numpy(unpacked[:, 0] if width is None else unpacked)
+    if last is not None:
+        last.bitmask, last.layout = block, layout
+    return block

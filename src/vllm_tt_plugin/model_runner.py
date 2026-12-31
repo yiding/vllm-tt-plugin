@@ -112,6 +112,7 @@ from vllm_tt_plugin.spec_decode import (
 )
 from vllm_tt_plugin.stage_outputs import TTStageFrame, set_tt_stage_outputs
 from vllm_tt_plugin.structured_output import (
+    LastGrammarBlock,
     capture_structured_decode_request_ids,
     get_tt_unconstrained_structured_req_ids,
     has_structured_outputs,
@@ -538,6 +539,7 @@ class TTModelRunner:
         # of the requests whose drafts that grammar bitmask was computed from.
         # See _grammar_validated_drafts.
         self._grammar_draft_handoff: dict[str, list[int]] = {}
+        self._last_grammar_block = LastGrammarBlock()
         self._grammar_handed_over_req_ids: set[str] = set()
         # Built on first use rather than here, because constructing it compiles
         # numba kernels and a launch that never speculates must not pay that.
@@ -3644,6 +3646,7 @@ class TTModelRunner:
                     if model_input.spec_mode is not None
                     else None
                 ),
+                last=getattr(self, "_last_grammar_block", None),
             )
         return reorder_grammar_bitmask_for_tt_batch(
             bitmask=bitmask,

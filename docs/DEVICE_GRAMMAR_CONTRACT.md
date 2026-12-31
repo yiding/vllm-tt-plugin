@@ -172,6 +172,7 @@ entry points cannot be mixed.
 | Row count | One sampler: at most `max_batch_size` rows; the adapter pads the rest as all-allowed. Several replicas in one adapter (`data_parallel > 1`): the sum of the replicas' `max_batch_size`, split in replica order. |
 | Empty rows | A row that allows no token has no legal draw: see [below](#a-row-that-allows-no-token). |
 | Lifetime | Each call replaces the whole mask. Nothing carries over between steps. |
+| Reuse | Read-only for the model. On a speculating launch, a step whose mask has the same shape and words as the last one built may hand over that same tensor object, so a model that keeps the object may keep what it derived from it. An equal mask can also arrive as another object. |
 | Absent mask | Under async scheduling, `grammar_bitmask` is `None` when every structured request in the step finished while it was in flight. Sample as without grammar. |
 
 Apply the mask after penalties and before temperature, top-k, top-p and

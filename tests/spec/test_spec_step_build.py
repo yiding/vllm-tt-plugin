@@ -13,17 +13,24 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.output import GrammarOutput
 
 import vllm_tt_plugin  # noqa: F401  (activates tt platform / ttnn import)
 from vllm_tt_plugin.input_batch import SamplingInputBatch
 from vllm_tt_plugin.model_input import replace_fields, slice_tt_sampling_params
+from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.spec_chain import chained_rows
 from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, accept_greedy_drafts
-from vllm_tt_plugin.structured_output import spec_grammar_bitmask_for_tt_batch
+from vllm_tt_plugin.structured_output import (
+    LastGrammarBlock,
+    spec_grammar_bitmask_for_tt_batch,
+)
 
 from . import sampled_sync_harness as harness
 from .sampled_target import SAMPLED_VOCAB_SIZE, SampledTarget
@@ -245,9 +252,7 @@ def test_every_word_of_the_grammar_block_is_written(seed, monkeypatch):
     """The block starts uninitialised; here it starts poisoned, so that a word
     the loop forgot is seen."""
     monkeypatch.setattr(
-        torch,
-        "empty",
-        lambda shape, **kwargs: torch.full(shape, 0x5A5A5A5A, **kwargs),
+        np, "empty", lambda shape, dtype: np.full(shape, 0x5A5A5A5A, dtype)
     )
     rng = random.Random(seed)
     width, words, batch_length = K + 1, 64, rng.randint(1, 6)
@@ -279,6 +284,112 @@ def test_every_word_of_the_grammar_block_is_written(seed, monkeypatch):
             else:
                 want = torch.full((words,), -1, dtype=torch.int32)
             assert torch.equal(got[row, column], want), (row, column)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_an_equal_grammar_block_is_the_last_one_s_object(seed):
+    """Steps over one buffer that is filled again each time, as vLLM's is. The
+    block is the last step's object exactly when it has the same shape and words
+    and comes from the same columns, and a block handed on never changes."""
+    rng = random.Random(seed)
+    words, last = 16, LastGrammarBlock()
+    buffer = torch.zeros((4 * (K + 1), words), dtype=torch.int32)
+    sets = [[rng.randrange(-(2**31), 2**31) for _ in range(words)] for _ in range(2)]
+    req_ids, counts, chosen = ["a", "b", "c"], {}, {}
+    handed, reused = [], 0
+    for step in range(60):
+        change = rng.choice(["none"] * 4 + ["bit", "swap", "rows", "sets", "width"])
+        if step == 0 or change == "rows":
+            counts = {r: rng.randint(1, K + 1) for r in req_ids}
+        if step == 0 or change == "sets":
+            chosen = {(r, j): rng.randrange(2) for r in req_ids for j in range(K + 1)}
+        order = [*req_ids, None]
+        if change == "swap":
+            rng.shuffle(order)
+        total = sum(counts.values())
+        rows = [sets[chosen[r, j]] for r in req_ids for j in range(counts[r])]
+        buffer[:] = -7  # what an earlier step left
+        buffer[:total] = _int32(rows)
+        if change == "bit":
+            row, word = rng.randrange(total), rng.randrange(words)
+            buffer[row, word] ^= 1 << rng.randrange(31)
+        arguments = dict(
+            bitmask=buffer[:total],
+            structured_output_request_ids=req_ids,
+            rows_per_request=counts,
+            row_req_ids=order,
+            batch_length=4,
+            width=None if change == "width" else K + 1,
+        )
+        before = last.bitmask, last.layout
+        got = spec_grammar_bitmask_for_tt_batch(**arguments, last=last)
+
+        want = spec_grammar_bitmask_for_tt_batch(**arguments)
+        _assert_same(got, want)
+        assert want is not got
+        if got is before[0]:
+            reused += 1
+        else:
+            assert (
+                before[0] is None
+                or before[1] != last.layout
+                or not torch.equal(before[0], got)
+            )
+            handed.append((got, want))
+    assert reused > 5 and len(handed) > 5
+    for block, words_then in handed:
+        assert torch.equal(block, words_then)
+
+
+@pytest.mark.parametrize("width", [None, 2])
+def test_a_grammar_block_never_shares_the_schedulers_buffer(width):
+    """Also when the buffer already has the block's rows in the block's order,
+    where a view of it would do for this step."""
+    buffer = torch.arange(8, dtype=torch.int32).view(4, 2)
+    counts = {"a": width or 1, "b": width or 1}
+    last = LastGrammarBlock()
+
+    def block():
+        return spec_grammar_bitmask_for_tt_batch(
+            bitmask=buffer[: sum(counts.values())],
+            structured_output_request_ids=["a", "b"],
+            rows_per_request=counts,
+            row_req_ids=["a", "b"],
+            batch_length=2,
+            width=width,
+            last=last,
+        )
+
+    first = block()
+    then = first.clone()
+    buffer += 1
+    assert torch.equal(first, then)
+    assert torch.equal(block(), then + 1)
+
+
+def test_the_runner_hands_on_the_same_block_until_a_set_changes():
+    runner = SimpleNamespace(_last_grammar_block=LastGrammarBlock())
+    step = SimpleNamespace(
+        structured_output_req_ids=frozenset({"a"}),
+        grammar_row_req_ids=("a", None),
+        grammar_rows_per_request={"a": 2},
+        spec_mode="argmax_ids",
+        input_tokens=torch.zeros((2, 3), dtype=torch.int32),
+    )
+    grammar = GrammarOutput(["a"], np.array([[1, 2], [3, 4]], dtype=np.int32))
+
+    def block():
+        return TTModelRunner._reorder_grammar_bitmask(
+            runner, grammar, step, lane_total=None
+        )
+
+    first = block()
+    assert block() is first
+    grammar.grammar_bitmask[1, 0] = 5
+    second = block()
+    assert second is not first and block() is second
+    assert first.tolist() == [[[1, 2], [3, 4], [-1, -1]], [[-1, -1]] * 3]
+    assert second[0].tolist() == [[1, 2], [5, 4], [-1, -1]]
 
 
 def test_sampling_rows_are_copies_in_the_order_asked_for():
