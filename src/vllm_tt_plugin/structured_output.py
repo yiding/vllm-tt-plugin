@@ -281,7 +281,10 @@ def spec_grammar_bitmask_for_tt_batch(
     """
     words = int(bitmask.shape[1])
     shape = (batch_length, words) if width is None else (batch_length, width, words)
-    unpacked = torch.full(shape, -1, dtype=bitmask.dtype, device=bitmask.device)
+    # Uninitialised: the loop below writes every word once. At a vocabulary of
+    # 262144 a row is 32 KB, so filling the whole block first would write most
+    # of it twice.
+    unpacked = torch.empty(shape, dtype=bitmask.dtype, device=bitmask.device)
 
     first_row: dict[str, int] = {}
     offset = 0
@@ -303,13 +306,18 @@ def spec_grammar_bitmask_for_tt_batch(
             "step disagree about how many rows each request owns"
         )
 
+    unmasked = list(range(min(batch_length, len(row_req_ids)), batch_length))
     for local_row, req_id in enumerate(row_req_ids[:batch_length]):
         start = first_row.get(req_id) if req_id is not None else None
         if start is None:
+            unmasked.append(local_row)
             continue
         if width is None:
             unpacked[local_row] = bitmask[start]
             continue
         columns = min(width, rows_per_request[req_id])
         unpacked[local_row, :columns] = bitmask[start : start + columns]
+        unpacked[local_row, columns:] = -1
+    for local_row in unmasked:
+        unpacked[local_row] = -1
     return unpacked
