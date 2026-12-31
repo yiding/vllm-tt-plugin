@@ -791,36 +791,31 @@ class InputBatch:
         return output_token_ids_tensor
 
     def block_tables_for_rows(
-        self, rows: torch.Tensor | list[int], width: int
+        self, rows: torch.Tensor | list[int], width: int, pad_to: int = 0
     ) -> list[torch.Tensor]:
-        """Per-group block tables sliced to ``rows`` and right-padded on the
-        block dimension to ``width``.
+        """Per-group block tables of ``rows``, right-padded with zeros on the
+        block dimension to ``width`` and with zero rows up to ``pad_to`` rows.
 
         Constant ``width`` (``max_num_blocks_per_req``) is required for ttnn
         tracing: runtime block tables must match the traced width even when
         their underlying group is narrower. Columns past each row's live
         block count are zero.
         """
+        row_list = rows.tolist() if isinstance(rows, torch.Tensor) else list(rows)
         out: list[torch.Tensor] = []
         for bt in self.block_table.block_tables:
-            bt_cpu = bt.get_cpu_tensor()[rows, :width].clone()
-            # vLLM tracks only the live prefix of a row; the columns past it
-            # keep earlier occupants' block ids (condense/move leave them), so a
-            # consumer that writes padded rows would reach another request's
-            # blocks. Zero them: 0 is the null block, never allocated.
-            # Index a tensor, not the NumPy array: NumPy turns a one-element tensor
-            # selector into scalar indexing and the mask below would lose its row axis.
-            live = torch.as_tensor(
-                np.asarray(bt.num_blocks_per_row), dtype=torch.int64
-            )[rows].reshape(-1)
-            cols = torch.arange(bt_cpu.shape[1], dtype=torch.int64)
-            bt_cpu[cols.unsqueeze(0) >= live.unsqueeze(1)] = 0
-            if bt_cpu.shape[1] < width:
-                pad = torch.zeros(
-                    bt_cpu.shape[0], width - bt_cpu.shape[1], dtype=bt_cpu.dtype
-                )
-                bt_cpu = torch.cat([bt_cpu, pad], dim=1)
-            out.append(bt_cpu)
+            table = bt.get_cpu_tensor().numpy()
+            columns = min(width, table.shape[1])
+            padded = np.zeros((max(len(row_list), pad_to), width), dtype=table.dtype)
+            for i, row in enumerate(row_list):
+                # vLLM tracks only the live prefix of a row; the columns past it
+                # keep earlier occupants' block ids (condense/move leave them),
+                # so a consumer that writes padded rows would reach another
+                # request's blocks. They stay zero here: 0 is the null block,
+                # never allocated.
+                live = min(int(bt.num_blocks_per_row[row]), columns)
+                padded[i, :live] = table[row, :live]
+            out.append(torch.from_numpy(padded))
         return out
 
 
@@ -1309,7 +1304,7 @@ class TTLaneInputBatch(InputBatch):
             gap[list(occupied)] = False
             for bt_cpu in out:
                 bt_cpu[gap] = 0
-        return [bt.contiguous() for bt in out]
+        return out
 
     def slot_sampling_params(self, rows: list[int]) -> TTSamplingParams:
         """Slice the slot-ordered sampling tensors to ``rows``."""

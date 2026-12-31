@@ -131,25 +131,40 @@ def model_sampling_fields(
 
 
 def slice_tt_sampling_params(
-    sampling: TTSamplingParams, rows: torch.Tensor | list[int]
+    sampling: Any, rows: torch.Tensor | list[int], pad_to: int = 0
 ) -> TTSamplingParams:
-    """Select ``rows`` from the per-row sampling tensors of ``sampling``.
+    """Copy ``rows`` out of the per-row sampling tensors of ``sampling`` (a
+    ``SamplingInputBatch``), followed by rows of its ``DEFAULTS`` up to
+    ``pad_to`` rows.
 
     ``num_logprobs >= 0`` encodes ``enable_log_probs`` (-2 means no logprobs, 0
     means the sampled token only).
     """
-    num_logprobs = sampling.num_logprobs[rows]
+    index = np.asarray(rows, dtype=np.int64)
+    live = len(index)
+
+    def take(name: str) -> np.ndarray:
+        # NumPy views of the tensors: each step copies ten columns of a few
+        # rows, where a torch call costs several times a NumPy one.
+        column = getattr(sampling, name).numpy()
+        if live >= pad_to:
+            return column[index]
+        padded = np.full(pad_to, sampling.DEFAULTS[name], dtype=column.dtype)
+        padded[:live] = column[index]
+        return padded
+
+    num_logprobs = take("num_logprobs")
     return TTMinPSamplingParams(
-        temperature=sampling.temperature[rows],
-        top_k=sampling.top_k[rows],
-        top_p=sampling.top_p[rows],
-        presence_penalty=sampling.presence_penalty[rows],
-        frequency_penalty=sampling.frequency_penalty[rows],
-        repetition_penalty=sampling.repetition_penalty[rows],
-        seed=sampling.seed[rows],
-        num_logprobs=num_logprobs,
-        enable_log_probs=num_logprobs >= 0,
-        min_p=sampling.min_p[rows],
+        temperature=torch.from_numpy(take("temperature")),
+        top_k=torch.from_numpy(take("top_k")),
+        top_p=torch.from_numpy(take("top_p")),
+        presence_penalty=torch.from_numpy(take("presence_penalty")),
+        frequency_penalty=torch.from_numpy(take("frequency_penalty")),
+        repetition_penalty=torch.from_numpy(take("repetition_penalty")),
+        seed=torch.from_numpy(take("seed")),
+        num_logprobs=torch.from_numpy(num_logprobs),
+        enable_log_probs=torch.from_numpy(num_logprobs >= 0),
+        min_p=torch.from_numpy(take("min_p")),
     )
 
 

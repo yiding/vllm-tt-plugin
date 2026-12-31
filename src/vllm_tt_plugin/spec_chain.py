@@ -151,12 +151,14 @@ def chained_rows(
     input_positions: torch.Tensor, num_drafts: int, draft_cap: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(tokens, positions, drafts, num_valid_drafts, accepted_counts)`` of a
-    chained step's live rows, every one a placeholder the model replaces.
+    chained step, every live row a placeholder the model replaces.
 
     ``input_positions`` is each row's plain decode position: the predecessor's
     column-0 position, since its commit is not applied. The positions sent are
     those of a predecessor that accepted all its drafts, the ones vLLM
-    scheduled; ``num_valid_drafts`` is the most the row may verify.
+    scheduled; ``num_valid_drafts`` is the most the row may verify. A row at a
+    negative position is a padding row: token 0 at position -1 in every column,
+    no drafts and a count of 1.
     """
     rows = int(input_positions.shape[0])
     width = 1 + num_drafts
@@ -166,6 +168,10 @@ def chained_rows(
     drafts = torch.full((rows, num_drafts), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
     num_valid = torch.full((rows,), int(draft_cap), dtype=torch.int32)
     counts = torch.ones(rows, dtype=torch.int32)
+    padding = input_positions < 0
+    tokens[padding] = 0
+    positions[padding] = -1
+    num_valid[padding] = 0
     return tokens, positions, drafts, num_valid, counts
 
 

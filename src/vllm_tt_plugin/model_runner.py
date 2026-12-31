@@ -79,7 +79,6 @@ from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.mamba_state import MambaCacheGroups, mamba_cache_groups
 from vllm_tt_plugin.model_input import (
-    TTMinPSamplingParams,
     TTModelInput,
     TTSamplingParams,
     declares_device_min_p,
@@ -172,16 +171,15 @@ class _SyncForward:
     spec_hidden: Any | None = None
 
 
-def _has_unresolved_commit(accepted_counts: torch.Tensor, num_rows: int) -> bool:
+def _has_unresolved_commit(accepted_counts: torch.Tensor) -> bool:
     """Whether a live row's previous step committed more than one token.
 
     ``accepted_counts`` is how the model finds which candidate state slot that
     commit landed on, so the step after such a commit carries the count even
-    when it drafts nothing. Only the live rows are read: a padding row sits at
-    the post-prefill default of 1 and owns no request, so it says nothing about
-    state to resolve.
+    when it drafts nothing. A padding row sits at the post-prefill default of 1,
+    so it never answers yes.
     """
-    return any(int(accepted_counts[row]) > 1 for row in range(num_rows))
+    return any(count > 1 for count in accepted_counts.tolist())
 
 
 class SpecWalk(NamedTuple):
@@ -221,7 +219,6 @@ def _step_verifies(
     every_row_speculable: bool,
     num_valid_drafts: torch.Tensor,
     accepted_counts: torch.Tensor,
-    num_rows: int,
 ) -> bool:
     """Whether a speculating launch sends the model a verify on this step.
 
@@ -248,9 +245,9 @@ def _step_verifies(
         return True
     if not every_row_speculable:
         return False
-    if bool(num_valid_drafts.any()):
+    if any(num_valid_drafts.tolist()):
         return True
-    return _has_unresolved_commit(accepted_counts, num_rows)
+    return _has_unresolved_commit(accepted_counts)
 
 
 def _coerce_output_block(
@@ -1396,28 +1393,7 @@ class TTModelRunner:
         Decode inputs are padded to the wire capacity, so the sampling rows must
         be padded to match; the padding rows carry neutral defaults.
         """
-        defaults = sample_params.create_default_tensors()
-
-        def take(name: str) -> torch.Tensor:
-            local = getattr(sample_params, name)[req_indices]
-            if local.shape[0] >= pad_to:
-                return local[:pad_to]
-            pad_count = pad_to - local.shape[0]
-            return torch.cat([local, defaults[name][:pad_count]])
-
-        num_logprobs = take("num_logprobs")
-        return TTMinPSamplingParams(
-            temperature=take("temperature"),
-            top_k=take("top_k"),
-            top_p=take("top_p"),
-            presence_penalty=take("presence_penalty"),
-            frequency_penalty=take("frequency_penalty"),
-            repetition_penalty=take("repetition_penalty"),
-            seed=take("seed"),
-            num_logprobs=num_logprobs,
-            enable_log_probs=num_logprobs >= 0,
-            min_p=take("min_p"),
-        )
+        return slice_tt_sampling_params(sample_params, req_indices, pad_to)
 
     # --- Per-request device state slots (see ``self._req_state_slot``) ---
 
@@ -1683,7 +1659,7 @@ class TTModelRunner:
     def _spec_row_state(
         accepted_counts_by_req: dict[str, int],
         scheduled_drafts: dict[str, list[int]],
-        row_req_ids: list[str],
+        row_req_ids: Sequence[str | None],
         num_drafts: int,
         draft_cap: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1705,7 +1681,10 @@ class TTModelRunner:
         state the count selects.
 
         A request absent from either mapping takes the post-prefill default: no
-        drafts, and a count of 1.
+        drafts, and a count of 1. So does a padding row, whose entry is ``None``:
+        it carries no draft and stands on its own input token. ``accepted_counts``
+        is a count in [1, 1+K] and is never 0, on a padding row as much as on a
+        real one.
 
         ``draft_cap`` is ``SpecPlan.draft_cap`` for this step's live rows, and
         ``None`` means ``num_drafts``. A proposal is made for the batch of the
@@ -1718,13 +1697,13 @@ class TTModelRunner:
             draft_cap = num_drafts
         if not 1 <= draft_cap <= num_drafts:
             raise ValueError(f"draft_cap must be in [1, {num_drafts}], got {draft_cap}")
-        drafts = torch.full(
-            (len(row_req_ids), num_drafts), PLACEHOLDER_TOKEN_ID, dtype=torch.int32
-        )
-        num_valid = torch.zeros(len(row_req_ids), dtype=torch.int32)
-        counts = torch.ones(len(row_req_ids), dtype=torch.int32)
-        for row, req_id in enumerate(row_req_ids):
-            counts[row] = accepted_counts_by_req.get(req_id, 1)
+        # Gathered in lists and turned into one tensor each: writing a tensor
+        # element by element costs a torch call per element.
+        drafts: list[list[int]] = []
+        num_valid: list[int] = []
+        counts: list[int] = []
+        for req_id in row_req_ids:
+            counts.append(accepted_counts_by_req.get(req_id, 1))
             row_drafts = scheduled_drafts.get(req_id) or ()
             valid = len(row_drafts)
             if valid > num_drafts:
@@ -1737,12 +1716,15 @@ class TTModelRunner:
                     f"request {req_id} was scheduled {valid} draft tokens, "
                     f"above the block's {num_drafts}: {list(row_drafts)}"
                 )
-            row_drafts = row_drafts[:draft_cap]
+            row_drafts = list(row_drafts[:draft_cap])
             valid = len(row_drafts)
-            num_valid[row] = valid
-            if valid:
-                drafts[row, :valid] = torch.tensor(row_drafts, dtype=torch.int32)
-        return drafts, num_valid, counts
+            num_valid.append(valid)
+            drafts.append(row_drafts + [PLACEHOLDER_TOKEN_ID] * (num_drafts - valid))
+        return (
+            torch.tensor(drafts, dtype=torch.int32).reshape(-1, num_drafts),
+            torch.tensor(num_valid, dtype=torch.int32),
+            torch.tensor(counts, dtype=torch.int32),
+        )
 
     def _publish_draft(self, req_id: str, tokens, device_sampled: bool) -> None:
         """Record this step's proposal for ``req_id``, or erase the last one.
@@ -2322,24 +2304,33 @@ class TTModelRunner:
         same no-position marker the unused rows of a padded decode carry. A
         padded column must therefore never be mistaken for a real candidate,
         which is what ``num_valid_drafts`` tells the model.
-        """
-        num_drafts = drafts.shape[1]
-        columns = torch.arange(num_drafts, dtype=torch.int32)
-        # True where a column lies past that row's valid draft count.
-        padded_draft = columns.unsqueeze(0) >= num_valid.unsqueeze(1)
-        # Column 0 is committed, so it is never padded.
-        padded = torch.cat(
-            [torch.zeros(drafts.shape[0], 1, dtype=torch.bool), padded_draft], dim=1
-        )
 
-        tokens = torch.cat([input_tokens, drafts], dim=1)
-        tokens = torch.where(
-            padded, torch.full_like(tokens, PLACEHOLDER_TOKEN_ID), tokens
+        A row at a negative position is a padding row, which carries token 0 in
+        every column rather than the short-row marker of a live row's unused
+        columns.
+        """
+        width = 1 + drafts.shape[1]
+        tokens: list[list[int]] = []
+        positions: list[list[int]] = []
+        for (token,), first, row_drafts, valid in zip(
+            input_tokens.tolist(),
+            input_positions.tolist(),
+            drafts.tolist(),
+            num_valid.tolist(),
+        ):
+            if first < 0:
+                tokens.append([0] * width)
+                positions.append([-1] * width)
+                continue
+            unused = width - 1 - valid
+            tokens.append(
+                [token, *row_drafts[:valid]] + [PLACEHOLDER_TOKEN_ID] * unused
+            )
+            positions.append([*range(first, first + 1 + valid)] + [-1] * unused)
+        return (
+            torch.tensor(tokens, dtype=input_tokens.dtype).reshape(-1, width),
+            torch.tensor(positions, dtype=input_positions.dtype).reshape(-1, width),
         )
-        offsets = torch.arange(1 + num_drafts, dtype=input_positions.dtype)
-        positions = input_positions.unsqueeze(1) + offsets.unsqueeze(0)
-        positions = torch.where(padded, torch.full_like(positions, -1), positions)
-        return tokens, positions
 
     def _spec_grammar_rows_per_request(
         self, scheduler_output: SchedulerOutput
@@ -2444,9 +2435,9 @@ class TTModelRunner:
         walk can certify on a model declaring ``spec_ids_are_sampled``;
         ``row_req_ids`` names the live requests and ``live_rows``
         the block row each sits at, ``None`` meaning the first
-        ``len(row_req_ids)`` rows. The front-packed builder passes its live
-        rows alone and pads afterwards; the lane builder passes its whole slot
-        batch, whose padding rows sit between the live ones.
+        ``len(row_req_ids)`` rows. Both builders pass the whole block the device
+        decodes: the front-packed one pads behind its live rows, and the lane
+        batch's padding rows sit between the live ones.
 
         A row no live request owns is a padding row whichever layout built it,
         in every column: token 0 and position -1, no drafts, a count of 1. That
@@ -2458,32 +2449,40 @@ class TTModelRunner:
         is the one thing that marks a row as owned by no request. So on a
         speculating launch such a row is sent inactive on every decode step,
         verify and ordinary decode alike, and the request's next scheduled
-        step rebuilds its row from host state. ``SpecPlan.draft_cap`` and
-        ``_step_verifies`` read the live rows alone, so a padding row never
-        decides the cap or the call shape. On an ordinary decode inside a
-        speculating launch the rows stay narrow and only an unresolved
-        ``accepted_counts`` is kept.
+        step rebuilds its row from host state. ``SpecPlan.draft_cap`` is asked
+        for the number of live rows, and a padding row's zero drafts and count
+        of 1 are what ``_step_verifies`` takes for nothing to verify, so a
+        padding row never decides the cap or the call shape. On an ordinary
+        decode inside a speculating launch the rows stay narrow and only an
+        unresolved ``accepted_counts`` is kept.
         """
         if not self._num_speculative_tokens:
             return SpecDecodeRows(input_tokens, input_positions)
         self._forget_finished_spec_state()
         num_rows = int(input_tokens.shape[0])
         num_live = len(row_req_ids)
-        rows = (
-            torch.arange(num_live, dtype=torch.int64)
-            if live_rows is None
-            else torch.as_tensor(live_rows, dtype=torch.int64)
-        )
-        if rows.shape != (num_live,) or (num_live and int(rows.max()) >= num_rows):
+        rows = list(range(num_live) if live_rows is None else live_rows)
+        if len(rows) != num_live or (rows and max(rows) >= num_rows):
             raise RuntimeError(
-                f"live_rows {rows.tolist()} do not place {num_live} live "
+                f"live_rows {rows} do not place {num_live} live "
                 f"requests {row_req_ids} inside a block of {num_rows} rows"
             )
-        padding = torch.ones(num_rows, dtype=torch.bool)
-        padding[rows] = False
-        if bool(padding.any()):
-            input_tokens = input_tokens.masked_fill(padding.unsqueeze(1), 0)
-            input_positions = input_positions.masked_fill(padding, -1)
+        # The request each block row belongs to, ``None`` on a padding row.
+        block_req_ids: list[str | None] = [None] * num_rows
+        for row, req_id in zip(rows, row_req_ids):
+            block_req_ids[row] = req_id
+        stale = [
+            row
+            for row, (req_id, token, position) in enumerate(
+                zip(block_req_ids, input_tokens.tolist(), input_positions.tolist())
+            )
+            if req_id is None and (token != [0] or position != -1)
+        ]
+        if stale:
+            input_tokens = input_tokens.clone()
+            input_tokens[stale] = 0
+            input_positions = input_positions.clone()
+            input_positions[stale] = -1
         # Consumed here on every step, whatever the step turns out to be: a
         # proposal is handed over once (``_drafts_to_verify``).
         scheduled_drafts = self._drafts_to_verify(scheduler_output, row_req_ids)
@@ -2492,7 +2491,9 @@ class TTModelRunner:
         if chain is not None:
             # The predecessor has not proposed yet: a held proposal would be
             # an older step's.
-            if any(scheduled_drafts.values()) or bool(padding.any()):
+            if any(scheduled_drafts.values()) or (
+                live_rows is not None and None in block_req_ids
+            ):
                 raise RuntimeError(
                     "a chained verify carries host drafts "
                     f"{ {r: d for r, d in scheduled_drafts.items() if d} } or "
@@ -2531,34 +2532,21 @@ class TTModelRunner:
             return SpecDecodeRows(input_tokens, input_positions)
         num_drafts = self._num_speculative_tokens
         spec_plan = getattr(self, "_spec_plan", None)
-        live_drafts, live_num_valid, live_counts = self._spec_row_state(
+        drafts, num_valid_drafts, accepted_counts = self._spec_row_state(
             self._req_accepted_counts,
             scheduled_drafts,
-            row_req_ids,
+            block_req_ids,
             num_drafts,
             spec_plan.draft_cap(num_live) if spec_plan is not None else None,
         )
-        # Every other row is a padding row: it carries no draft and stands on
-        # its own input token, which is the count 1. ``accepted_counts`` is a
-        # count in [1, 1+K] and is never 0, on a padding row as much as on a
-        # real one.
-        drafts = torch.full(
-            (num_rows, num_drafts), PLACEHOLDER_TOKEN_ID, dtype=torch.int32
-        )
-        drafts[rows] = live_drafts
-        num_valid_drafts = torch.zeros(num_rows, dtype=torch.int32)
-        num_valid_drafts[rows] = live_num_valid
-        accepted_counts = torch.ones(num_rows, dtype=torch.int32)
-        accepted_counts[rows] = live_counts
         if _step_verifies(
             self._spec_supports_narrow_decode,
             all(
                 self._request_is_speculable(req_id, device_sampled)
                 for req_id in row_req_ids
             ),
-            live_num_valid,
-            live_counts,
-            num_live,
+            num_valid_drafts,
+            accepted_counts,
         ):
             spec_mode = self._spec_mode_for_step(
                 row_req_ids,
@@ -2570,12 +2558,9 @@ class TTModelRunner:
             input_tokens, input_positions = self._spec_candidate_block(
                 drafts, num_valid_drafts, input_tokens, input_positions
             )
-            # A padding row's draft columns carry token 0 like its column 0,
-            # not the short-row marker of a live row's unused columns.
-            input_tokens = input_tokens.masked_fill(padding.unsqueeze(1), 0)
             if self.async_decode_scheduling:
                 self._grammar_draft_handoff = self._structured_drafts(
-                    row_req_ids, live_drafts, live_num_valid
+                    row_req_ids, drafts[rows], num_valid_drafts[rows]
                 )
             return SpecDecodeRows(
                 input_tokens,
@@ -2599,7 +2584,7 @@ class TTModelRunner:
         # that declares ``supports_narrow_decode`` reaches this: for any other,
         # the step stays a wide verify whose rows all carry zero valid drafts,
         # because that model implements one input shape.
-        if not _has_unresolved_commit(live_counts, num_live):
+        if not _has_unresolved_commit(accepted_counts):
             accepted_counts = None
         # Each row commits one token here, which is the count 1. Reset at the
         # build because the ordinary commit path records no count.
@@ -2674,26 +2659,6 @@ class TTModelRunner:
                 ),
                 self.tt_per_lane_max_num_seqs,
             )
-
-        # Second dim of each block table is (ceil(max_model_len / block_size)).
-        # Slice/pad to ``self.max_num_blocks_per_req``: slicing handles
-        # over-wide tables when the total KV-cache limit is tighter than
-        # ``ceil(max_model_len / block_size)``, and padding handles
-        # under-wide ones from hybrid kv-cache groups whose native
-        # block-table widths differ after upstream page-size unification.
-        target_width = self.max_num_blocks_per_req
-        block_tables_per_group = input_batch.block_tables_for_rows(
-            req_indices, target_width
-        )
-
-        # Group-0 view kept on TTModelInput.block_tables for back-compat with
-        # the single-tensor consumers (decode_forward page_table arg). Hybrid
-        # models additionally consume ``block_tables_per_group`` via the
-        # ``page_tables_per_group`` kwarg in submit_prefill / submit_decode; the
-        # legacy generator_vllm wrappers strip it on the way through and raise
-        # loudly if the list has more than one entry. With MambaSpec groups,
-        # ``build_model_input`` replaces it with the first attention group's.
-        block_tables = block_tables_per_group[0]
 
         # NOTE: We assume that all sequences in the group are all prompts or
         # all decodes.
@@ -2787,11 +2752,19 @@ class TTModelRunner:
             self._reset_spec_state_for_prefill(row_req_ids)
             device_sampled = None  # a prefill step decides at its submission
         else:
-            positions_np = input_batch.num_tokens[req_indices] - 1
+            # The rows are laid out at the wire capacity from here on, so that
+            # every tensor of the step is built once at its final size. A
+            # padding row carries token 0 at position -1, which is no position.
+            # TODO: Remove once TT models can support arbitrary batch sizes.
+            last_np = input_batch.num_tokens[req_indices] - 1
+            positions_np = np.full(
+                max(num_reqs, decode_pad_to), -1, dtype=last_np.dtype
+            )
+            positions_np[:num_reqs] = last_np
+            tokens_np = np.zeros((len(positions_np), 1), dtype=np.int32)
+            tokens_np[:num_reqs, 0] = input_batch.token_ids_cpu[req_indices, last_np]
             input_positions = torch.from_numpy(positions_np)
-            input_tokens = input_batch.token_ids_cpu_tensor[
-                req_indices, positions_np
-            ].view(-1, 1)
+            input_tokens = torch.from_numpy(tokens_np)
             prompt_lens = None
             # Record whether the padded decode layout changed since the previous
             # decode. The controller translates this lifecycle fact into either
@@ -2804,7 +2777,6 @@ class TTModelRunner:
             device_sampled = self._decode_device_sampled(
                 scheduler_output, grammar_output, req_indices
             )
-            # The live rows alone; the padding below widens with the block.
             spec = self._spec_decode_rows(
                 scheduler_output,
                 row_req_ids,
@@ -2820,85 +2792,37 @@ class TTModelRunner:
             spec_mode = spec.spec_mode
             spec_min_tokens = spec.spec_min_tokens
 
-            # TODO: Remove once TT models can support arbitrary batch sizes.
-            # Pad decode to the lane/rank wire capacity.
-            if input_tokens.shape[0] < decode_pad_to:
-                batch_pad = decode_pad_to - input_tokens.shape[0]
-                # Width comes from the built block: 1 for a plain decode, 1+K
-                # for a speculative one.
-                input_tokens = torch.cat(
-                    [
-                        input_tokens,
-                        torch.zeros(
-                            batch_pad, input_tokens.shape[1], dtype=torch.int32
-                        ),
-                    ]
-                )
-                # Pad positions with -1 to indicate no position
-                input_positions = torch.cat(
-                    [
-                        input_positions,
-                        torch.full(
-                            (batch_pad, *input_positions.shape[1:]),
-                            -1,
-                            dtype=input_positions.dtype,
-                        ),
-                    ]
-                )
-                if spec_drafts is not None:
-                    # The accept walk reads the drafts against the verify's
-                    # own row count, so they pad with the rows.
-                    spec_drafts = torch.cat(
-                        [
-                            spec_drafts,
-                            torch.full(
-                                (batch_pad, spec_drafts.shape[1]),
-                                PLACEHOLDER_TOKEN_ID,
-                                dtype=torch.int32,
-                            ),
-                        ]
-                    )
-                if num_valid_drafts is not None:
-                    num_valid_drafts = torch.cat(
-                        [num_valid_drafts, torch.zeros(batch_pad, dtype=torch.int32)]
-                    )
-                if accepted_counts is not None:
-                    # A padding row carries no draft and stands on its own
-                    # input token, which is the count 1: ``accepted_counts`` is
-                    # a count in [1, 1+K] and is never 0, on a padding row as
-                    # much as on a real one.
-                    accepted_counts = torch.cat(
-                        [accepted_counts, torch.ones(batch_pad, dtype=torch.int32)]
-                    )
-                # Pad each per-group block table to the same wire capacity so
-                # the device sees a fixed shape regardless of how many users
-                # are active. Keep ``block_tables`` aliased to the (now padded)
-                # group-0 view, matching the alias set up where
-                # ``block_tables_per_group`` is built.
-                block_tables_per_group = [
-                    torch.cat(
-                        [bt, torch.zeros(batch_pad, bt.shape[1], dtype=bt.dtype)],
-                        dim=0,
-                    )
-                    for bt in block_tables_per_group
-                ]
-                block_tables = block_tables_per_group[0]
-                # Sampling parameters are intentionally NOT padded here. The
-                # per-row wire tensors are built below by
-                # ``_sampling_params_for_padded_decode``, which takes this
-                # build's ``req_indices`` rows and right-pads with fresh
-                # defaults. The persistent ``input_batch.sampling`` tail is
-                # never read, so there is nothing to default in place.
+        # Unpadded for a prefill, the wire capacity for a decode.
+        batch_rows = int(input_tokens.shape[0])
 
-        row_req_ids = [input_batch.req_ids[i] for i in req_indices]
+        # Second dim of each block table is (ceil(max_model_len / block_size)).
+        # Slice/pad to ``self.max_num_blocks_per_req``: slicing handles
+        # over-wide tables when the total KV-cache limit is tighter than
+        # ``ceil(max_model_len / block_size)``, and padding handles
+        # under-wide ones from hybrid kv-cache groups whose native
+        # block-table widths differ after upstream page-size unification.
+        block_tables_per_group = input_batch.block_tables_for_rows(
+            req_indices, self.max_num_blocks_per_req, batch_rows
+        )
 
-        tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
-        if not is_prompt and input_tokens.shape[0] > len(req_indices):
+        # Group-0 view kept on TTModelInput.block_tables for back-compat with
+        # the single-tensor consumers (decode_forward page_table arg). Hybrid
+        # models additionally consume ``block_tables_per_group`` via the
+        # ``page_tables_per_group`` kwarg in submit_prefill / submit_decode; the
+        # legacy generator_vllm wrappers strip it on the way through and raise
+        # loudly if the list has more than one entry. With MambaSpec groups,
+        # ``build_model_input`` replaces it with the first attention group's.
+        block_tables = block_tables_per_group[0]
+
+        if batch_rows > num_reqs:
             # Decode inputs are padded to the rank batch size; pad the sampling
             # params to match, right-filling padding rows with neutral defaults.
+            # The persistent ``input_batch.sampling`` tail is never read.
             tt_sampling_params = self._sampling_params_for_padded_decode(
-                sample_params, req_indices, input_tokens.shape[0]
+                sample_params, req_indices, batch_rows
             )
+        else:
+            tt_sampling_params = slice_tt_sampling_params(sample_params, req_indices)
 
         if self.model_config.is_multimodal_model and is_prompt:
             multi_modal_kwargs = self._gather_multi_modal_inputs(
@@ -2942,8 +2866,6 @@ class TTModelRunner:
             # Using torch tensor instead of numpy array for consistency
             # because we need it as tensor for gather.
             bitmask = torch.from_numpy(bitmask)
-            # unpadded for prefill, padded for decode
-            batch_length = input_tokens.shape[0]
             # `structured_output_request_ids` comes from GrammarOutput as a list
             # of request IDs (bitmask rows are in this order). TT does not support
             # speculative decoding in this path, so we assume a single bitmask row
@@ -2957,7 +2879,7 @@ class TTModelRunner:
                 bitmask=bitmask,
                 structured_output_request_ids=structured_output_request_ids,
                 row_req_ids=row_req_ids,
-                batch_length=batch_length,
+                batch_length=batch_rows,
                 expected_structured_output_request_ids=structured_output_req_ids,
             )
 
@@ -3072,8 +2994,6 @@ class TTModelRunner:
             # This means sampling is not perfectly deterministic
             # whenever device sampling is enabled.
 
-        block_tables_per_group = [bt.contiguous() for bt in block_tables_per_group]
-        block_tables = block_tables_per_group[0]
         # State follows the request, not the row (``self._req_state_slot``), which
         # subsumes the batch's condense-move remap.
         input_batch.reset_slot_remap()
@@ -3122,7 +3042,7 @@ class TTModelRunner:
             defer_device_sampling=defer_device_sampling,
             structured_output_req_ids=structured_output_req_ids,
             grammar_row_req_ids=tuple(row_req_ids)
-            + (None,) * (input_tokens.shape[0] - len(row_req_ids)),
+            + (None,) * (batch_rows - len(row_req_ids)),
             # Already in post-remap row order: ``req_indices`` reads the
             # persistent batch after ``condense`` moved every surviving
             # request's speculative state down with it.
